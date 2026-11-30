@@ -55,18 +55,7 @@ impl std::error::Error for BuildError {}
 /// [`Index`].
 #[derive(Debug)]
 pub struct IndexBuilder {
-    names: String,
-    lower: Vec<u8>,
-    name_start: Vec<u32>,
-    lower_start: Vec<u32>,
-    parent: Vec<u32>,
-    size: Vec<u64>,
-    ext: Vec<u32>,
-    is_dir: Vec<bool>,
-    modified: Vec<u32>,
-    depth: Vec<u8>,
-    exts: Vec<String>,
-    ext_ids: HashMap<String, u32>,
+    index: Index,
 }
 
 impl Default for IndexBuilder {
@@ -78,36 +67,22 @@ impl Default for IndexBuilder {
 impl IndexBuilder {
     pub fn new() -> Self {
         IndexBuilder {
-            names: String::new(),
-            lower: Vec::new(),
-            name_start: vec![0],
-            lower_start: vec![0],
-            parent: Vec::new(),
-            size: Vec::new(),
-            ext: Vec::new(),
-            is_dir: Vec::new(),
-            modified: Vec::new(),
-            depth: Vec::new(),
-            // Id 0 means "no extension".
-            exts: vec![String::new()],
-            ext_ids: HashMap::new(),
+            index: Index::empty(),
         }
     }
 
     /// Number of entries added so far.
     pub fn len(&self) -> usize {
-        self.parent.len()
+        self.index.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.parent.is_empty()
+        self.index.is_empty()
     }
 
-    /// Add a file or folder and return its id.
-    ///
-    /// `parent` is `None` for a root such as `C:\`. Because a child can only
-    /// name a parent that already has an id, parents always come before
-    /// their children; the search relies on that order.
+    /// Add an entry and return its id. `parent` must be a folder that was
+    /// added before; `None` makes a top-level entry. `size` is ignored for
+    /// folders.
     pub fn add(
         &mut self,
         parent: Option<EntryId>,
@@ -128,96 +103,21 @@ impl IndexBuilder {
         size: u64,
         modified: u32,
     ) -> Result<EntryId, BuildError> {
-        let id = u32::try_from(self.len()).map_err(|_| BuildError::TooLarge)?;
-        if id == NO_PARENT {
-            return Err(BuildError::TooLarge);
-        }
-        let mut depth = 0u8;
-        if let Some(parent) = parent {
-            match self.is_dir.get(parent as usize) {
-                None => return Err(BuildError::UnknownParent(parent)),
-                Some(false) => return Err(BuildError::ParentIsFile(parent)),
-                Some(true) => depth = self.depth[parent as usize].saturating_add(1),
-            }
-        }
-
-        let lowered;
-        let lower_name: &str = if name
-            .bytes()
-            .any(|byte| !byte.is_ascii() || byte.is_ascii_uppercase())
-        {
-            lowered = name.to_lowercase();
-            &lowered
-        } else {
-            name
-        };
-
-        // Work out both end offsets before touching anything, so a full
-        // index is left exactly as it was.
-        let name_end = self.names.len().checked_add(name.len());
-        let lower_end = self
-            .lower
-            .len()
-            .checked_add(lower_name.len())
-            .and_then(|end| end.checked_add(1));
-        let (Some(name_end), Some(lower_end)) = (name_end, lower_end) else {
-            return Err(BuildError::TooLarge);
-        };
-        let name_end = u32::try_from(name_end).map_err(|_| BuildError::TooLarge)?;
-        let lower_end = u32::try_from(lower_end).map_err(|_| BuildError::TooLarge)?;
-
-        let ext = match kind {
-            Kind::File => self.ext_id_for(lower_name),
-            Kind::Dir => NO_EXT,
-        };
-
-        self.names.push_str(name);
-        self.lower.extend_from_slice(lower_name.as_bytes());
-        // A NUL after every name keeps a match from running across two names.
-        self.lower.push(0);
-        self.name_start.push(name_end);
-        self.lower_start.push(lower_end);
-        self.parent.push(parent.unwrap_or(NO_PARENT));
-        self.size.push(size);
-        self.ext.push(ext);
-        self.is_dir.push(kind == Kind::Dir);
-        self.modified.push(modified);
-        self.depth.push(depth);
-        Ok(id)
+        self.index.push_entry(parent, name, kind, size, modified)
     }
 
-    fn ext_id_for(&mut self, lower_name: &str) -> u32 {
-        let Some(ext) = extension_of(lower_name) else {
-            return NO_EXT;
-        };
-        if let Some(&id) = self.ext_ids.get(ext) {
-            return id;
-        }
-        let Ok(id) = u32::try_from(self.exts.len()) else {
-            return NO_EXT;
-        };
-        self.exts.push(ext.to_owned());
-        self.ext_ids.insert(ext.to_owned(), id);
-        id
+    pub fn finish(mut self) -> Index {
+        self.index.shrink();
+        self.index
     }
+}
 
-    /// Finish building.
-    pub fn finish(self) -> Index {
-        Index {
-            newest: self.modified.iter().copied().max().unwrap_or(0),
-            modified: self.modified.into_boxed_slice(),
-            depth: self.depth.into_boxed_slice(),
-            names: self.names.into_boxed_str(),
-            lower: self.lower.into_boxed_slice(),
-            name_start: self.name_start.into_boxed_slice(),
-            lower_start: self.lower_start.into_boxed_slice(),
-            parent: self.parent.into_boxed_slice(),
-            size: self.size.into_boxed_slice(),
-            ext: self.ext.into_boxed_slice(),
-            is_dir: self.is_dir.into_boxed_slice(),
-            exts: self.exts,
-            ext_ids: self.ext_ids,
-        }
+/// Make sure `vec` has room for `more` items, growing it by a sixteenth
+/// at a time. Doubling, as `Vec` does on its own, would set aside tens of
+/// megabytes for one more name.
+fn room<T>(vec: &mut Vec<T>, more: usize) {
+    if vec.capacity() - vec.len() < more {
+        vec.reserve_exact(more.max(vec.len() / 16).max(256));
     }
 }
 
@@ -244,30 +144,61 @@ pub struct SearchResult {
 #[derive(Debug)]
 pub struct Index {
     /// Every name as given, end to end.
-    names: Box<str>,
+    names: String,
     /// Every name in lowercase, each followed by a NUL byte.
-    lower: Box<[u8]>,
+    lower: Vec<u8>,
     /// Where each name starts in `names`; one extra element marks the end.
-    name_start: Box<[u32]>,
+    name_start: Vec<u32>,
     /// Where each name starts in `lower`; one extra element marks the end.
-    lower_start: Box<[u32]>,
-    parent: Box<[u32]>,
-    size: Box<[u64]>,
-    ext: Box<[u32]>,
-    is_dir: Box<[bool]>,
+    lower_start: Vec<u32>,
+    parent: Vec<u32>,
+    size: Vec<u64>,
+    ext: Vec<u32>,
+    is_dir: Vec<bool>,
     /// Seconds since 1970, or 0 when not known.
-    modified: Box<[u32]>,
+    modified: Vec<u32>,
     /// How many folders deep the entry is; top-level entries are 0.
-    depth: Box<[u8]>,
+    depth: Vec<u8>,
+    /// Entries taken out since the index was built. Their ids are not
+    /// handed out again, and their names stay in the buffers until the
+    /// index is built afresh.
+    removed: Vec<bool>,
+    removed_count: usize,
     /// The latest `modified` of any entry. "Recent" is measured from here,
     /// so ranking needs no clock.
     newest: u32,
+    /// How many entries have `newest` as their time.
+    newest_count: usize,
     exts: Vec<String>,
     ext_ids: HashMap<String, u32>,
 }
 
 impl Index {
-    /// Number of entries.
+    fn empty() -> Self {
+        Index {
+            names: String::new(),
+            lower: Vec::new(),
+            name_start: vec![0],
+            lower_start: vec![0],
+            parent: Vec::new(),
+            size: Vec::new(),
+            ext: Vec::new(),
+            is_dir: Vec::new(),
+            modified: Vec::new(),
+            depth: Vec::new(),
+            removed: Vec::new(),
+            removed_count: 0,
+            newest: 0,
+            newest_count: 0,
+            // Id 0 means "no extension".
+            exts: vec![String::new()],
+            ext_ids: HashMap::new(),
+        }
+    }
+
+    /// Number of entry ids handed out, including those of entries taken
+    /// out since. Ids run from 0 to `len() - 1`; ask [`name`](Self::name)
+    /// or [`is_removed`](Self::is_removed) whether one is still there.
     pub fn len(&self) -> usize {
         self.parent.len()
     }
@@ -276,10 +207,298 @@ impl Index {
         self.parent.is_empty()
     }
 
+    /// Number of entries that are still there.
+    pub fn count(&self) -> usize {
+        self.len() - self.removed_count
+    }
+
+    /// Whether the entry was taken out. Ids that were never handed out
+    /// count as taken out.
+    pub fn is_removed(&self, id: EntryId) -> bool {
+        self.removed.get(id as usize).is_none_or(|&removed| removed)
+    }
+
+    /// Number of entries taken out since the index was built.
+    pub fn removed_count(&self) -> usize {
+        self.removed_count
+    }
+
+    fn live(&self, id: EntryId) -> Option<usize> {
+        let i = id as usize;
+        (!*self.removed.get(i)?).then_some(i)
+    }
+
+    /// Add an entry at the end. Used by the builder, where the vectors may
+    /// grow the usual way.
+    fn push_entry(
+        &mut self,
+        parent: Option<EntryId>,
+        name: &str,
+        kind: Kind,
+        size: u64,
+        modified: u32,
+    ) -> Result<EntryId, BuildError> {
+        let id = u32::try_from(self.len()).map_err(|_| BuildError::TooLarge)?;
+        if id == NO_PARENT {
+            return Err(BuildError::TooLarge);
+        }
+        let mut depth = 0u8;
+        if let Some(parent) = parent {
+            match self.live(parent).map(|p| (self.is_dir[p], p)) {
+                None => return Err(BuildError::UnknownParent(parent)),
+                Some((false, _)) => return Err(BuildError::ParentIsFile(parent)),
+                Some((true, p)) => depth = self.depth[p].saturating_add(1),
+            }
+        }
+
+        let lowered;
+        let lower_name: &str = if name
+            .bytes()
+            .any(|byte| !byte.is_ascii() || byte.is_ascii_uppercase())
+        {
+            lowered = name.to_lowercase();
+            &lowered
+        } else {
+            name
+        };
+
+        let name_end = self.names.len().checked_add(name.len());
+        let lower_end = self
+            .lower
+            .len()
+            .checked_add(lower_name.len())
+            .and_then(|end| end.checked_add(1));
+        let (Some(name_end), Some(lower_end)) = (name_end, lower_end) else {
+            return Err(BuildError::TooLarge);
+        };
+        let name_end = u32::try_from(name_end).map_err(|_| BuildError::TooLarge)?;
+        let lower_end = u32::try_from(lower_end).map_err(|_| BuildError::TooLarge)?;
+
+        let ext = match kind {
+            Kind::File => self.ext_id_for(lower_name),
+            Kind::Dir => NO_EXT,
+        };
+
+        self.names.push_str(name);
+        self.lower.extend_from_slice(lower_name.as_bytes());
+        self.lower.push(0);
+        self.name_start.push(name_end);
+        self.lower_start.push(lower_end);
+        self.parent.push(parent.unwrap_or(NO_PARENT));
+        self.size.push(if kind == Kind::Dir { 0 } else { size });
+        self.ext.push(ext);
+        self.is_dir.push(kind == Kind::Dir);
+        self.modified.push(modified);
+        self.depth.push(depth);
+        self.removed.push(false);
+        self.note_time(modified);
+        Ok(id)
+    }
+
+    fn ext_id_for(&mut self, lower_name: &str) -> u32 {
+        let Some(ext) = extension_of(lower_name) else {
+            return NO_EXT;
+        };
+        if let Some(&id) = self.ext_ids.get(ext) {
+            return id;
+        }
+        let Ok(id) = u32::try_from(self.exts.len()) else {
+            return NO_EXT;
+        };
+        self.exts.push(ext.to_owned());
+        self.ext_ids.insert(ext.to_owned(), id);
+        id
+    }
+
+    fn shrink(&mut self) {
+        self.names.shrink_to_fit();
+        self.lower.shrink_to_fit();
+        self.name_start.shrink_to_fit();
+        self.lower_start.shrink_to_fit();
+        self.parent.shrink_to_fit();
+        self.size.shrink_to_fit();
+        self.ext.shrink_to_fit();
+        self.is_dir.shrink_to_fit();
+        self.modified.shrink_to_fit();
+        self.depth.shrink_to_fit();
+        self.removed.shrink_to_fit();
+    }
+
+    /// Add an entry to a finished index, inside the folder `parent`. The
+    /// new entry gets the next id and is searchable at once.
+    pub(crate) fn add_entry(
+        &mut self,
+        parent: EntryId,
+        name: &str,
+        kind: Kind,
+        size: u64,
+        modified: u32,
+    ) -> Result<EntryId, BuildError> {
+        // Grow gently: a finished index is big, and one more entry should
+        // not set aside as much again.
+        if self.names.capacity() - self.names.len() < name.len() {
+            self.names
+                .reserve_exact(name.len().max(self.names.len() / 16).max(4096));
+        }
+        // Lowercasing can make a name longer, three times at most.
+        room(&mut self.lower, name.len() * 3 + 1);
+        for column in [
+            &mut self.name_start,
+            &mut self.lower_start,
+            &mut self.parent,
+        ] {
+            room(column, 1);
+        }
+        room(&mut self.ext, 1);
+        room(&mut self.modified, 1);
+        room(&mut self.size, 1);
+        room(&mut self.is_dir, 1);
+        room(&mut self.depth, 1);
+        room(&mut self.removed, 1);
+        self.push_entry(Some(parent), name, kind, size, modified)
+    }
+
+    /// Take an entry out. Taking out a folder that still has entries
+    /// inside leaves those entries without a folder; the caller has to move
+    /// them with [`move_children`](Self::move_children) or take them out
+    /// too.
+    pub(crate) fn remove_entry(&mut self, id: EntryId) {
+        let Some(i) = self.live(id) else {
+            return;
+        };
+        self.removed[i] = true;
+        self.removed_count += 1;
+        self.forget_time(self.modified[i]);
+        self.settle_newest();
+    }
+
+    /// Change an entry's size and time of last change.
+    pub(crate) fn update_entry(&mut self, id: EntryId, size: u64, modified: u32) {
+        let Some(i) = self.live(id) else {
+            return;
+        };
+        if !self.is_dir[i] {
+            self.size[i] = size;
+        }
+        if self.modified[i] != modified {
+            self.forget_time(self.modified[i]);
+            self.modified[i] = modified;
+            self.note_time(modified);
+            self.settle_newest();
+        }
+    }
+
+    fn note_time(&mut self, modified: u32) {
+        if modified == 0 || modified < self.newest {
+            return;
+        }
+        if modified > self.newest {
+            self.newest = modified;
+            self.newest_count = 0;
+        }
+        self.newest_count += 1;
+    }
+
+    fn forget_time(&mut self, modified: u32) {
+        if modified != 0 && modified == self.newest {
+            self.newest_count -= 1;
+        }
+    }
+
+    /// When the last entry with the newest time is gone, find the newest
+    /// time again. It is one pass over the times, a millisecond or two on a
+    /// big drive.
+    fn settle_newest(&mut self) {
+        if self.newest_count > 0 || self.newest == 0 {
+            return;
+        }
+        self.newest = 0;
+        for (i, &modified) in self.modified.iter().enumerate() {
+            if self.removed[i] || modified == 0 || modified < self.newest {
+                continue;
+            }
+            if modified > self.newest {
+                self.newest = modified;
+                self.newest_count = 0;
+            }
+            self.newest_count += 1;
+        }
+    }
+
+    /// Move every entry whose folder was taken out into the folder that
+    /// replaced it, as `moved` says. Returns false if some entry's folder
+    /// was taken out and not replaced; that entry is left as it was.
+    ///
+    /// One pass over all entries.
+    pub(crate) fn move_children(&mut self, moved: &HashMap<EntryId, EntryId>) -> bool {
+        let mut all_placed = true;
+        for i in 0..self.len() {
+            if self.removed[i] {
+                continue;
+            }
+            let parent = self.parent[i];
+            if parent == NO_PARENT || !self.removed[parent as usize] {
+                continue;
+            }
+            match moved.get(&parent) {
+                Some(&to) => self.parent[i] = to,
+                None => all_placed = false,
+            }
+        }
+        all_placed
+    }
+
+    /// Work out every entry's depth again, after folders moved. One pass
+    /// over all entries.
+    pub(crate) fn recompute_depths(&mut self) {
+        let n = self.len();
+        let mut done = vec![false; n];
+        let mut chain: Vec<usize> = Vec::new();
+        for i in 0..n {
+            if self.removed[i] || done[i] {
+                continue;
+            }
+            chain.clear();
+            let mut x = i;
+            let above = loop {
+                if done[x] {
+                    break Some(self.depth[x]);
+                }
+                chain.push(x);
+                if chain.len() > n {
+                    // A loop; only damaged data can make one. Stop here.
+                    break None;
+                }
+                match self.parent[x] {
+                    NO_PARENT => break None,
+                    parent => x = parent as usize,
+                }
+            };
+            let mut depth = above.map_or(0, |above| above.saturating_add(1));
+            for &entry in chain.iter().rev() {
+                self.depth[entry] = depth;
+                done[entry] = true;
+                depth = depth.saturating_add(1);
+            }
+        }
+    }
+
+    /// The folder an entry is in, also for an entry that was taken out.
+    pub(crate) fn parent_of_any(&self, id: EntryId) -> Option<EntryId> {
+        match self.parent.get(id as usize) {
+            Some(&parent) if parent != NO_PARENT => Some(parent),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn depth(&self, id: EntryId) -> Option<u8> {
+        self.live(id).map(|i| self.depth[i])
+    }
+
     /// The entry's own name, as it was given. Returns `None` for an id that
     /// is not in this index.
     pub fn name(&self, id: EntryId) -> Option<&str> {
-        let i = id as usize;
+        let i = self.live(id)?;
         let start = *self.name_start.get(i)? as usize;
         let end = *self.name_start.get(i + 1)? as usize;
         self.names.get(start..end)
@@ -287,37 +506,38 @@ impl Index {
 
     /// The entry's parent folder, or `None` for a root or an unknown id.
     pub fn parent(&self, id: EntryId) -> Option<EntryId> {
-        match self.parent.get(id as usize) {
-            Some(&parent) if parent != NO_PARENT => Some(parent),
-            _ => None,
-        }
+        self.live(id)?;
+        self.parent_of_any(id)
     }
 
     /// Size in bytes, or `None` for an unknown id.
     pub fn size(&self, id: EntryId) -> Option<u64> {
-        self.size.get(id as usize).copied()
+        self.live(id).map(|i| self.size[i])
     }
 
     /// When the entry was last changed, in seconds since the start of
     /// 1970, if that is known.
     pub fn modified(&self, id: EntryId) -> Option<u32> {
-        self.modified
-            .get(id as usize)
-            .copied()
+        self.live(id)
+            .map(|i| self.modified[i])
             .filter(|&seconds| seconds != 0)
     }
 
     pub fn kind(&self, id: EntryId) -> Option<Kind> {
-        self.is_dir
-            .get(id as usize)
-            .map(|&is_dir| if is_dir { Kind::Dir } else { Kind::File })
+        self.live(id).map(|i| {
+            if self.is_dir[i] {
+                Kind::Dir
+            } else {
+                Kind::File
+            }
+        })
     }
 
     /// The lowercase extension of a file, without the dot.
     pub fn extension(&self, id: EntryId) -> Option<&str> {
-        match self.ext.get(id as usize) {
-            Some(&ext) if ext != NO_EXT => self.exts.get(ext as usize).map(String::as_str),
-            _ => None,
+        match self.ext[self.live(id)?] {
+            NO_EXT => None,
+            ext => self.exts.get(ext as usize).map(String::as_str),
         }
     }
 
@@ -344,30 +564,43 @@ impl Index {
     /// Bytes of memory the index holds, not counting the small extension
     /// table.
     pub fn memory_bytes(&self) -> usize {
-        self.names.len()
-            + self.lower.len()
-            + std::mem::size_of_val(&*self.name_start)
-            + std::mem::size_of_val(&*self.lower_start)
-            + std::mem::size_of_val(&*self.parent)
-            + std::mem::size_of_val(&*self.size)
-            + std::mem::size_of_val(&*self.ext)
-            + std::mem::size_of_val(&*self.is_dir)
-            + std::mem::size_of_val(&*self.modified)
-            + std::mem::size_of_val(&*self.depth)
+        fn bytes<T>(vec: &Vec<T>) -> usize {
+            vec.capacity() * std::mem::size_of::<T>()
+        }
+        self.names.capacity()
+            + bytes(&self.lower)
+            + bytes(&self.name_start)
+            + bytes(&self.lower_start)
+            + bytes(&self.parent)
+            + bytes(&self.size)
+            + bytes(&self.ext)
+            + bytes(&self.is_dir)
+            + bytes(&self.modified)
+            + bytes(&self.depth)
+            + bytes(&self.removed)
     }
 
     /// Find the entries that match `query`. Counts every match and returns
-    /// the first `limit` of them.
+    /// the best `limit` of them, best first.
     pub fn search(&self, query: &Query, limit: usize) -> SearchResult {
+        let (total, ranked) = self.ranked(query, limit);
+        SearchResult {
+            total,
+            hits: ranked.into_iter().map(|(_, id)| id).collect(),
+        }
+    }
+
+    /// [`search`](Self::search), with each hit's score.
+    pub(crate) fn ranked(&self, query: &Query, limit: usize) -> (usize, Vec<(u32, EntryId)>) {
         if query.is_empty() {
-            return SearchResult::default();
+            return (0, Vec::new());
         }
         let wanted_ext = match &query.ext {
             None => None,
             Some(ext) => match self.ext_ids.get(ext) {
                 Some(&id) => Some(id),
                 // No file in the index has this extension.
-                None => return SearchResult::default(),
+                None => return (0, Vec::new()),
             },
         };
 
@@ -375,7 +608,10 @@ impl Index {
         let smart = query.scope == Scope::Smart;
         // in_path[i]: every word so far appears somewhere in entry i's path.
         let mut in_path: Vec<bool> = Vec::new();
-        let mut word = vec![false; n];
+        // word[i]: whether the current word is somewhere in entry i's path,
+        // or UNKNOWN until worked out.
+        let mut word = vec![UNKNOWN; n];
+        let mut chain: Vec<usize> = Vec::new();
         // quality[i]: how well the words fit entry i's own name, added up
         // over the words. 0 means no word is in the name at all.
         let mut quality = vec![0u8; n];
@@ -385,26 +621,15 @@ impl Index {
 
         for (position, term) in query.terms.iter().enumerate() {
             if position > 0 {
-                word.fill(false);
+                word.fill(UNKNOWN);
             }
             self.mark_names_containing(term.as_bytes(), &mut word, &mut quality, &mut covered);
-            // Parents come before their children, so by the time the loop
-            // reaches an entry its parent's answer is already final. One
-            // pass therefore carries a match in a folder's name down to
-            // everything inside that folder.
-            for i in 0..n {
-                if !word[i] {
-                    let parent = self.parent[i];
-                    if parent != NO_PARENT && word[parent as usize] {
-                        word[i] = true;
-                    }
-                }
-            }
+            self.carry_down(&mut word, &mut chain);
             if position == 0 {
-                in_path.clone_from(&word);
+                in_path = word.iter().map(|&here| here == YES).collect();
             } else {
                 for (all, &here) in in_path.iter_mut().zip(&word) {
-                    *all &= here;
+                    *all &= here == YES;
                 }
             }
         }
@@ -419,6 +644,9 @@ impl Index {
         let mut worst_kept = 0u32;
         for i in 0..n {
             if has_terms && !(in_path[i] && (!smart || quality[i] > 0)) {
+                continue;
+            }
+            if self.removed[i] {
                 continue;
             }
             if let Some(ext) = wanted_ext
@@ -455,12 +683,57 @@ impl Index {
                 worst_kept = *score;
             }
         }
-        let hits = best
+        let ranked = best
             .into_sorted_vec()
             .into_iter()
-            .map(|Reverse((_, Reverse(id)))| id)
+            .map(|Reverse((score, Reverse(id)))| (score, id))
             .collect();
-        SearchResult { total, hits }
+        (total, ranked)
+    }
+
+    /// Carry a word found in a folder's name down to everything inside
+    /// that folder: after this, `word[i]` is YES or NO for every entry.
+    ///
+    /// In an index as built, folders come before what is inside them, so
+    /// one pass in id order finds each folder's answer already settled.
+    /// Changes since can put a folder after its contents (a file moved into
+    /// a new folder keeps its id); for those the answer is worked out by
+    /// walking up, once, and kept.
+    fn carry_down(&self, word: &mut [u8], chain: &mut Vec<usize>) {
+        let n = word.len();
+        for i in 0..n {
+            if word[i] != UNKNOWN {
+                continue;
+            }
+            let parent = self.parent[i];
+            if parent == NO_PARENT {
+                word[i] = NO;
+                continue;
+            }
+            let parent = parent as usize;
+            if parent < i {
+                word[i] = word[parent];
+                continue;
+            }
+            chain.clear();
+            let mut x = i;
+            let answer = loop {
+                if word[x] != UNKNOWN {
+                    break word[x];
+                }
+                chain.push(x);
+                if chain.len() > n {
+                    break NO;
+                }
+                match self.parent[x] {
+                    NO_PARENT => break NO,
+                    up => x = up as usize,
+                }
+            };
+            for &entry in chain.iter() {
+                word[entry] = answer;
+            }
+        }
     }
 
     /// How high entry `i` should come in the results. Higher is better.
@@ -504,7 +777,7 @@ impl Index {
     fn mark_names_containing(
         &self,
         needle: &[u8],
-        marks: &mut [bool],
+        marks: &mut [u8],
         quality: &mut [u8],
         covered: &mut [u8],
     ) {
@@ -548,7 +821,7 @@ impl Index {
                 place += 1;
             }
 
-            marks[entry] = true;
+            marks[entry] = YES;
             quality[entry] = quality[entry].saturating_add(fit_here);
             covered[entry] = covered[entry].saturating_add(length);
             from = next;
@@ -559,6 +832,11 @@ impl Index {
         }
     }
 }
+
+/// States of an entry while a word is carried down from folders.
+const UNKNOWN: u8 = 0;
+const YES: u8 = 1;
+const NO: u8 = 2;
 
 /// The highest value [`fit`] gives.
 const BEST_FIT: u8 = 12;
@@ -879,6 +1157,9 @@ mod tests {
             .unwrap_or(0);
         let mut hits = Vec::new();
         for id in 0..index.len() as EntryId {
+            if index.is_removed(id) {
+                continue;
+            }
             let own = index.name(id).unwrap().to_lowercase();
             let mut parts = vec![own.clone()];
             let mut current = id;
@@ -1030,6 +1311,194 @@ mod tests {
                 assert_eq!(few.hits, slow[..slow.len().min(7)], "{text} {scope:?}");
             }
         }
+    }
+
+    /// A small, repeatable source of made-up choices.
+    struct Dice(u64);
+
+    impl Dice {
+        fn roll(&mut self, sides: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % sides as u64) as usize
+        }
+
+        fn pick<T: Copy>(&mut self, from: &[T]) -> T {
+            from[self.roll(from.len())]
+        }
+    }
+
+    fn is_inside(index: &Index, id: EntryId, folder: EntryId) -> bool {
+        let mut at = Some(id);
+        while let Some(here) = at {
+            if here == folder {
+                return true;
+            }
+            at = index.parent(here);
+        }
+        false
+    }
+
+    #[test]
+    fn agrees_with_the_slow_search_after_changes_in_place() {
+        let mut index = crate::synthetic::build(2_000).unwrap();
+        let mut dice = Dice(0x2545_F491_4F6C_DD1D);
+        let words = ["draft", "invoice", "zeta", "react", "2026", "photo"];
+        let exts = ["pdf", "txt", "jpg", ""];
+        let mut replaced_folders = 0;
+        for round in 0..400 {
+            let live: Vec<EntryId> = (0..index.len() as EntryId)
+                .filter(|&id| !index.is_removed(id))
+                .collect();
+            let folders: Vec<EntryId> = live
+                .iter()
+                .copied()
+                .filter(|&id| index.kind(id) == Some(Kind::Dir))
+                .collect();
+            let files: Vec<EntryId> = live
+                .iter()
+                .copied()
+                .filter(|&id| index.kind(id) == Some(Kind::File))
+                .collect();
+            let time = 1_790_000_000 - dice.roll(3_000) as u32 * 86_400;
+            match dice.roll(6) {
+                0 => {
+                    let name = format!("{}-{round}.{}", dice.pick(&words), dice.pick(&exts));
+                    let folder = dice.pick(&folders);
+                    index
+                        .add_entry(folder, &name, Kind::File, round as u64, time)
+                        .unwrap();
+                }
+                1 => {
+                    let name = format!("{} {round}", dice.pick(&words));
+                    let folder = dice.pick(&folders);
+                    index.add_entry(folder, &name, Kind::Dir, 0, time).unwrap();
+                }
+                2 => index.remove_entry(dice.pick(&files)),
+                3 => {
+                    // The newest entries are the ones most worth changing:
+                    // that is when the newest time has to be found again.
+                    let entry = *live.last().unwrap();
+                    index.update_entry(entry, 7, time);
+                    index.update_entry(dice.pick(&live), 9, time);
+                }
+                _ => {
+                    // Replace a folder, maybe under a new name in another
+                    // folder, and move what it holds into the new entry.
+                    let old = dice.pick(&folders);
+                    let Some(_) = index.parent(old) else {
+                        continue;
+                    };
+                    let target = dice.pick(&folders);
+                    if is_inside(&index, target, old) {
+                        continue;
+                    }
+                    let name = format!("{} moved {round}", dice.pick(&words));
+                    let old_depth = index.depth(old);
+                    let new = index.add_entry(target, &name, Kind::Dir, 0, time).unwrap();
+                    index.remove_entry(old);
+                    assert!(index.move_children(&HashMap::from([(old, new)])));
+                    if index.depth(new) != old_depth {
+                        index.recompute_depths();
+                    }
+                    replaced_folders += 1;
+                }
+            }
+        }
+        assert!(replaced_folders > 30);
+        assert!(index.removed_count() > 50);
+        // Some contents now come before their folder.
+        assert!(
+            (0..index.len() as EntryId)
+                .any(|id| index.parent(id).is_some_and(|parent| parent > id))
+        );
+
+        let texts = [
+            "draft",
+            "zeta moved",
+            "invoice ext:pdf",
+            "react 2026",
+            "photo",
+            "ext:jpg",
+            "ext:txt draft",
+            "moved",
+            "e",
+            "project-00003 src",
+        ];
+        for text in texts {
+            for scope in [Scope::Smart, Scope::Path] {
+                let query = Query::parse(text).with_scope(scope);
+                let fast = index.search(&query, usize::MAX);
+                let slow = search_slowly(&index, &query);
+                assert_eq!(fast.total, slow.len(), "{text} {scope:?}");
+                assert_eq!(fast.hits, slow, "{text} {scope:?}");
+                let few = index.search(&query, 7);
+                assert_eq!(few.hits, slow[..slow.len().min(7)], "{text} {scope:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn removed_entries_are_gone_from_every_answer() {
+        let mut builder = IndexBuilder::new();
+        let root = builder.add(None, "/", Kind::Dir, 0).unwrap();
+        let docs = builder.add(Some(root), "Docs", Kind::Dir, 0).unwrap();
+        let note = builder
+            .add_dated(Some(docs), "note.txt", Kind::File, 4, 50)
+            .unwrap();
+        let mut index = builder.finish();
+        assert_eq!((index.len(), index.count()), (3, 3));
+
+        index.remove_entry(note);
+        index.remove_entry(note); // Twice changes nothing.
+        assert_eq!(
+            (index.len(), index.count(), index.removed_count()),
+            (3, 2, 1)
+        );
+        assert!(index.is_removed(note));
+        assert!(index.is_removed(99));
+        assert_eq!(index.name(note), None);
+        assert_eq!(index.path(note), None);
+        assert_eq!(index.size(note), None);
+        assert_eq!(index.kind(note), None);
+        assert_eq!(index.parent(note), None);
+        assert_eq!(index.search(&Query::parse("note"), 10).total, 0);
+        // Nothing can be added inside a removed entry or a file.
+        index.remove_entry(docs);
+        assert_eq!(
+            index.add_entry(docs, "x", Kind::File, 0, 0),
+            Err(BuildError::UnknownParent(docs))
+        );
+        let file = index.add_entry(root, "a.txt", Kind::File, 1, 0).unwrap();
+        assert_eq!(
+            index.add_entry(file, "x", Kind::File, 0, 0),
+            Err(BuildError::ParentIsFile(file))
+        );
+    }
+
+    #[test]
+    fn finds_the_newest_time_again_when_its_entry_goes() {
+        let mut index = folder_of(&[("a", Some(10)), ("b", Some(0)), ("c", Some(0))]);
+        // Recency is measured from the newest entry: "a" is ten days older.
+        let a = 1;
+        let newest_then = |index: &Index| {
+            index
+                .ranked(&Query::parse("a"), 1)
+                .1
+                .first()
+                .map(|&(score, _)| score)
+        };
+        let before = newest_then(&index);
+        index.remove_entry(2);
+        // "c" still has the newest time, so nothing changes for "a".
+        assert_eq!(newest_then(&index), before);
+        index.remove_entry(3);
+        // Now "a" is the newest entry left, which makes it recent.
+        assert!(newest_then(&index) > before);
+        index.update_entry(a, 1, TODAY - 20 * DAY);
+        assert_eq!(index.modified(a), Some(TODAY - 20 * DAY));
+        assert_eq!(index.size(a), Some(1));
     }
 
     // ---- Ranking -----------------------------------------------------------

@@ -271,14 +271,21 @@ fn run_watch(args: &[String]) -> Result<(), Stop> {
         if changed == 0 {
             continue;
         }
-        live.index().map_err(|e| failed(&e))?;
-        let rebuilt = started.elapsed() - polled;
+        let how = if live.needs_rebuild() {
+            let started = Instant::now();
+            live.index().map_err(|e| failed(&e))?;
+            format!(
+                "read in {}, index built afresh in {}",
+                millis(polled),
+                millis(started.elapsed())
+            )
+        } else {
+            format!("index updated in {}", millis(polled))
+        };
         let stats = live.stats();
         println!(
-            "{} changed: read in {}, index rebuilt in {}. Now {} files and {} folders.",
+            "{} changed: {how}. Now {} files and {} folders.",
             group(changed),
-            millis(polled),
-            millis(rebuilt),
             group(stats.files),
             group(stats.dirs),
         );
@@ -431,6 +438,26 @@ fn run_bench(args: &[String]) -> Result<(), Stop> {
             group(total),
             millis(median),
             millis(slowest)
+        );
+    }
+
+    drop(index);
+    let rounds = 50;
+    let (entries, times) =
+        synthetic::time_changes(files, rounds).map_err(|e| Stop::Failed(e.to_string()))?;
+    println!();
+    println!(
+        "Changes made in place, on a fresh made-up drive of {} entries ({rounds} of each):",
+        group(entries)
+    );
+    println!();
+    println!("{:<39} {:>10} {:>10}", "change", "median", "slowest");
+    for time in times {
+        println!(
+            "{:<39} {:>10} {:>10}",
+            time.label,
+            format!("{:.3} ms", time.median.as_secs_f64() * 1000.0),
+            format!("{:.3} ms", time.slowest.as_secs_f64() * 1000.0),
         );
     }
     Ok(())

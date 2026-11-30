@@ -27,11 +27,11 @@ use crate::mft::{FileTable, MftError};
 
 /// The low 48 bits of a file reference are the record's number in the
 /// table. The high 16 bits count how often that slot has been reused.
-const RECORD_NUMBER_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
+pub(crate) const RECORD_NUMBER_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 /// The record number NTFS always gives the top folder of a drive.
-const ROOT_RECORD: u64 = 5;
+pub(crate) const ROOT_RECORD: u64 = 5;
 /// Records below this number are NTFS's own bookkeeping files.
-const FIRST_ORDINARY_RECORD: u64 = 16;
+pub(crate) const FIRST_ORDINARY_RECORD: u64 = 16;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 /// Bytes in a version 2 change-journal record before the file name.
 const USN_V2_HEADER: usize = 60;
@@ -278,6 +278,34 @@ impl VolumeRecords {
         found
     }
 
+    /// The current rows of one record number. A file with two names has
+    /// two.
+    pub(crate) fn rows_for(&self, record: u64) -> Vec<RecordRow<'_>> {
+        self.rows_of(record)
+            .into_iter()
+            .map(|i| {
+                let row = &self.rows[i];
+                RecordRow {
+                    record: row.record,
+                    parent: row.parent,
+                    name: self.name(row),
+                    is_dir: row.is_dir,
+                    size: row.size,
+                    modified: row.modified,
+                }
+            })
+            .collect()
+    }
+
+    /// The highest record number with a current row.
+    pub(crate) fn highest_record(&self) -> Option<u64> {
+        self.rows
+            .iter()
+            .filter(|row| !row.dead)
+            .map(|row| row.record)
+            .max()
+    }
+
     /// Forget everything known about one record number.
     pub fn remove_record(&mut self, record: u64) {
         for i in self.rows_of(record) {
@@ -459,6 +487,18 @@ pub fn build_index(
     root_name: &str,
     records: &VolumeRecords,
 ) -> Result<(Index, VolumeStats), BuildError> {
+    build_index_mapped(root_name, records, |_, _| {}, |_, _| {})
+}
+
+/// [`build_index`], telling `placed` the record number behind each entry
+/// and `left_out` the folder record and record number of each row that
+/// could not be reached.
+pub(crate) fn build_index_mapped(
+    root_name: &str,
+    records: &VolumeRecords,
+    mut placed_as: impl FnMut(u64, EntryId),
+    mut left_out: impl FnMut(u64, u64),
+) -> Result<(Index, VolumeStats), BuildError> {
     let rows = &records.rows;
     let mut order: Vec<usize> = (0..rows.len())
         .filter(|&i| !rows[i].dead && rows[i].record >= FIRST_ORDINARY_RECORD)
@@ -487,11 +527,13 @@ pub fn build_index(
     let mut entered: HashSet<u64> = HashSet::from([ROOT_RECORD]);
     let mut queue: VecDeque<(u64, EntryId)> = VecDeque::from([(ROOT_RECORD, root)]);
     let mut placed = 0usize;
+    // Per position in `order`: whether that row went into the index.
+    let mut went_in = vec![false; order.len()];
 
     while let Some((folder, folder_id)) = queue.pop_front() {
         let first = order.partition_point(|&i| rows[i].parent < folder);
         let count = order[first..].partition_point(|&i| rows[i].parent == folder);
-        for &i in &order[first..first + count] {
+        for (position, &i) in order[first..first + count].iter().enumerate() {
             let row = &rows[i];
             if row.is_dir {
                 if !entered.insert(row.record) {
@@ -506,8 +548,9 @@ pub fn build_index(
                 )?;
                 stats.dirs += 1;
                 queue.push_back((row.record, id));
+                placed_as(row.record, id);
             } else {
-                builder.add_dated(
+                let id = builder.add_dated(
                     Some(folder_id),
                     records.name(row),
                     Kind::File,
@@ -515,11 +558,18 @@ pub fn build_index(
                     row.modified,
                 )?;
                 stats.files += 1;
+                placed_as(row.record, id);
             }
+            went_in[first + position] = true;
             placed += 1;
         }
     }
 
+    for (position, &i) in order.iter().enumerate() {
+        if !went_in[position] {
+            left_out(rows[i].parent, rows[i].record);
+        }
+    }
     stats.unreachable = order.len() - placed;
     Ok((builder.finish(), stats))
 }
@@ -719,6 +769,32 @@ impl LiveDrive {
         }
     }
 
+    /// True when a change could not be made to the index in place, and
+    /// the next call to [`index`](Self::index) builds it afresh.
+    pub fn needs_rebuild(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.inner.needs_rebuild()
+        }
+        #[cfg(not(windows))]
+        {
+            match self.never {}
+        }
+    }
+
+    /// How many times the index was built from all records: once when
+    /// opening, and again for each change that could not be made in place.
+    pub fn full_builds(&self) -> usize {
+        #[cfg(windows)]
+        {
+            self.inner.full_builds()
+        }
+        #[cfg(not(windows))]
+        {
+            match self.never {}
+        }
+    }
+
     /// How long catching up took while opening.
     pub fn caught_up_in(&self) -> Duration {
         #[cfg(windows)]
@@ -745,7 +821,8 @@ impl LiveDrive {
         }
     }
 
-    /// The index, rebuilt first if a poll changed anything.
+    /// The index, with every change taken in by [`poll`](Self::poll). Built
+    /// afresh first if a change could not be made in place.
     pub fn index(&mut self) -> Result<&Index, LiveError> {
         #[cfg(windows)]
         {
