@@ -65,14 +65,15 @@ jobs:
           index_drive table "File table read again"
           index_drive records "Records from Windows read again"
       # Index the drive, keep watching it, and meanwhile create, rename and
-      # delete a file. The watcher repeats its search after every change it
-      # sees, so its output shows the file appear, change name and go.
+      # move a file, rename its folder, and delete it all. The watcher
+      # repeats its search after every change it sees, so its output shows
+      # each step, and whether the index was updated in place.
       - if: runner.os == 'Windows'
         name: Follow changes on the runner's system drive
         shell: bash
         run: |
           out="$RUNNER_TEMP/watch.txt"
-          ./target/release/seekvo-engine watch C seekvo-watch-demo --path --limit 5 --seconds 20 > "$out" 2>&1 &
+          ./target/release/seekvo-engine watch C seekvo-watch-demo --path --limit 5 --seconds 26 > "$out" 2>&1 &
           watcher=$!
           for _ in $(seq 1 180); do
             grep -q "^Watching" "$out" && break
@@ -85,17 +86,26 @@ jobs:
           sleep 4
           mv "$demo/first.txt" "$demo/renamed.txt"
           sleep 4
+          mkdir "$demo/inner"
+          mv "$demo/renamed.txt" "$demo/inner/"
+          sleep 4
+          mv "$demo/inner" "$demo/inner2"
+          sleep 4
           rm -r "$demo"
           status=0
           wait "$watcher" || status=$?
           cat "$out"
           echo "::notice title=Following changes start::$(head -n 1 "$out")"
-          grep -m 4 " changed: " "$out" | while read -r line; do
+          grep -m 6 " changed: " "$out" | while read -r line; do
             echo "::notice title=Following changes::$line"
           done
-          # The file must have been seen under both names, and seen to go.
+          # The file must have been seen under both names, in the new folder
+          # under both of its names, and seen to go.
           grep -q 'seekvo-watch-demo\\first.txt' "$out"
           grep -q 'seekvo-watch-demo\\renamed.txt' "$out"
+          grep -q 'seekvo-watch-demo\\inner\\renamed.txt' "$out"
+          grep -q 'seekvo-watch-demo\\inner2\\renamed.txt' "$out"
+          grep -q "index updated in" "$out"
           tail -n 3 "$out" | grep -q "^0 matches"
           exit "$status"
       # Save the index, make a file while nothing is watching, then start

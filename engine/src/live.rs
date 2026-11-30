@@ -12,6 +12,9 @@
 //! new size and a delete all come out of that one step, and a missed or
 //! repeated journal line cannot leave the index wrong.
 //!
+//! The index then changes only the entries of those records, so a change
+//! is searchable in a fraction of a millisecond; see the `mirror` module.
+//!
 //! Nothing here is Windows-specific: the drive is anything that can hand
 //! over one file record ([`RecordSource`]) and read its journal
 //! ([`Journal`]).
@@ -21,9 +24,10 @@ use std::fmt;
 use std::io;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::index::{BuildError, Index, IndexBuilder};
+use crate::index::{BuildError, Index};
 use crate::mft::{FileRecord, parse_file_record};
-use crate::ntfs::{JournalEntry, VolumeRecords, VolumeStats, build_index};
+use crate::mirror::{Applied, Mirror, REBUILD_AFTER_REMOVED};
+use crate::ntfs::{JournalEntry, VolumeRecords, VolumeStats};
 
 /// Hands over single file records as the file system has them right now.
 pub trait RecordSource {
@@ -168,6 +172,8 @@ fn look_up(number: u64, source: &mut dyn RecordSource) -> io::Result<Lookup> {
 }
 
 /// Look at one record again and replace what `records` knows about it.
+/// Returns the number of the record that was replaced: `number`, or the
+/// file it belongs to if `number` is one of its overflow records.
 ///
 /// Works the same whether the file is new, renamed, moved, resized, has a
 /// name more or less, or is gone.
@@ -175,11 +181,11 @@ pub fn refresh(
     records: &mut VolumeRecords,
     number: u64,
     source: &mut dyn RecordSource,
-) -> io::Result<()> {
+) -> io::Result<u64> {
     let (number, file) = match look_up(number, source)? {
         Lookup::Gone => {
             records.remove_record(number);
-            return Ok(());
+            return Ok(number);
         }
         Lookup::File(file) => (number, file),
         // The journal named an overflow record. Look at the file it is
@@ -188,7 +194,7 @@ pub fn refresh(
             Lookup::File(file) => (main, file),
             Lookup::Gone | Lookup::PartOf(_) => {
                 records.remove_record(main);
-                return Ok(());
+                return Ok(main);
             }
         },
     };
@@ -209,7 +215,7 @@ pub fn refresh(
     for (parent, name) in &file.names {
         records.push_dated(number, *parent, name, file.is_dir, size, modified);
     }
-    Ok(())
+    Ok(number)
 }
 
 /// An index of a drive that can be brought up to date at any time.
@@ -219,12 +225,17 @@ pub struct Live<V> {
     root_name: String,
     /// Where in the journal to continue from.
     cursor: i64,
-    index: Index,
-    stats: VolumeStats,
-    /// Records changed since `index` was built.
-    dirty: bool,
+    /// The index and what keeps it in step with `records`. `None` when it
+    /// has to be built afresh before the next search.
+    mirror: Option<Mirror>,
+    /// How many times the index was built from all records.
+    full_builds: usize,
+    /// Counts from the last full build, for while the next one is pending.
+    built_stats: VolumeStats,
     /// Tidy the records up once this many rows have been replaced.
     tidy_after: usize,
+    /// Build the index afresh once this many entries have been taken out.
+    rebuild_after: usize,
     /// How many records were looked at again while catching up at the
     /// start, and how long that took.
     caught_up: usize,
@@ -280,10 +291,11 @@ impl<V: RecordSource + Journal> Live<V> {
             root_name: root_name.to_owned(),
             cursor,
             // Built below, once, after catching up.
-            index: IndexBuilder::new().finish(),
-            stats: VolumeStats::default(),
-            dirty: true,
+            mirror: None,
+            full_builds: 0,
+            built_stats: VolumeStats::default(),
             tidy_after: 50_000,
+            rebuild_after: REBUILD_AFTER_REMOVED,
             caught_up: 0,
             caught_up_in: Duration::ZERO,
         };
@@ -295,10 +307,12 @@ impl<V: RecordSource + Journal> Live<V> {
     }
 
     /// Read what the journal has added since last time and bring the
-    /// records up to date. Returns how many files were looked at again.
+    /// records and the index up to date. Returns how many files were looked
+    /// at again.
     ///
-    /// The index itself is rebuilt by the next call to [`index`](Self::index),
-    /// so several polls in a row cost one rebuild.
+    /// The index is changed in place, entry by entry. In the rare case
+    /// where that is not possible, it is built afresh by the next call to
+    /// [`index`](Self::index) instead.
     pub fn poll(&mut self) -> Result<usize, LiveError> {
         self.apply_journal(None)
     }
@@ -329,11 +343,15 @@ impl<V: RecordSource + Journal> Live<V> {
             }
         }
 
+        let mut changed: BTreeSet<u64> = BTreeSet::new();
         for &number in &touched {
-            refresh(&mut self.records, number, &mut self.volume)?;
+            changed.insert(refresh(&mut self.records, number, &mut self.volume)?);
         }
-        if !touched.is_empty() {
-            self.dirty = true;
+        if let Some(mirror) = &mut self.mirror
+            && !changed.is_empty()
+            && mirror.apply(&self.records, &changed, self.rebuild_after) == Applied::NeedsBuild
+        {
+            self.mirror = None;
         }
         if self.records.stale_rows() >= self.tidy_after {
             self.records.seal();
@@ -341,26 +359,43 @@ impl<V: RecordSource + Journal> Live<V> {
         Ok(touched.len())
     }
 
-    /// The index, rebuilt first if anything changed since it was built.
+    /// The index. Changes taken in by [`poll`](Self::poll) are already in
+    /// it, except when a change could not be made in place; then the index
+    /// is built afresh here first.
     pub fn index(&mut self) -> Result<&Index, LiveError> {
-        if self.dirty {
-            let (index, stats) = build_index(&self.root_name, &self.records)?;
-            self.index = index;
-            self.stats = stats;
-            self.dirty = false;
+        if self.mirror.is_none() {
+            let mirror = Mirror::build(&self.root_name, &self.records)?;
+            self.built_stats = mirror.stats(&self.records);
+            self.mirror = Some(mirror);
+            self.full_builds += 1;
         }
-        Ok(&self.index)
+        Ok(self
+            .mirror
+            .as_ref()
+            .expect("built just above if it was missing")
+            .index())
     }
 
-    /// True when a poll changed something and the index has not been
-    /// rebuilt since.
+    /// True when the next call to [`index`](Self::index) has to build the
+    /// index afresh.
     pub fn needs_rebuild(&self) -> bool {
-        self.dirty
+        self.mirror.is_none()
     }
 
-    /// Counts from the last time the index was built.
+    /// How many times the index has been built from all records: once at
+    /// the start, and again for each change that could not be made in
+    /// place.
+    pub fn full_builds(&self) -> usize {
+        self.full_builds
+    }
+
+    /// Counts for the index as it is now, or, while a full build is
+    /// pending, as it was after the last one.
     pub fn stats(&self) -> VolumeStats {
-        self.stats
+        match &self.mirror {
+            Some(mirror) => mirror.stats(&self.records),
+            None => self.built_stats,
+        }
     }
 
     /// How many records were looked at again at the start, to catch up
@@ -393,6 +428,11 @@ impl<V: RecordSource + Journal> Live<V> {
     #[cfg(test)]
     fn tidy_after(&mut self, rows: usize) {
         self.tidy_after = rows;
+    }
+
+    #[cfg(test)]
+    fn rebuild_after(&mut self, removed: usize) {
+        self.rebuild_after = removed;
     }
 }
 
@@ -503,6 +543,7 @@ mod tests {
     fn listing<V: RecordSource + Journal>(live: &mut Live<V>) -> Vec<(String, u64)> {
         let index = live.index().unwrap();
         let mut found: Vec<(String, u64)> = (1..index.len() as EntryId)
+            .filter(|&id| !index.is_removed(id))
             .map(|id| {
                 let path = index.path(id).unwrap().replace('\\', "/");
                 (path, index.size(id).unwrap())
@@ -539,9 +580,11 @@ mod tests {
         let mut live = follow(&mut drive, records);
         live.volume.write(40, file(DOCS, "new.txt", 7), NOW);
         assert!(live.poll().unwrap() >= 1);
-        assert!(live.needs_rebuild());
-        assert!(listing(&mut live).contains(&entry("/Docs/new.txt", 7)));
+        // Taken in on the spot: nothing left to build.
+        assert!(!live.needs_rebuild());
         assert_eq!(live.stats().files, 3);
+        assert!(listing(&mut live).contains(&entry("/Docs/new.txt", 7)));
+        assert_eq!(live.full_builds(), 1);
     }
 
     #[test]
@@ -745,17 +788,19 @@ mod tests {
         }
         assert_eq!(live.stats().files, 2);
         assert!(live.poll().unwrap() >= 5);
+        assert_eq!(live.stats().files, 7);
         assert_eq!(live.poll().unwrap(), 0);
-        // Counts are from the last build, which has not happened yet.
-        assert_eq!(live.stats().files, 2);
-        listing(&mut live);
         assert_eq!(live.stats().files, 7);
     }
 
     fn modified<V: RecordSource + Journal>(live: &mut Live<V>, path: &str) -> Option<u32> {
         let index = live.index().unwrap();
         let id = (0..index.len() as EntryId)
-            .find(|&id| index.path(id).unwrap().replace('\\', "/") == path)
+            .find(|&id| {
+                index
+                    .path(id)
+                    .is_some_and(|found| found.replace('\\', "/") == path)
+            })
             .unwrap();
         index.modified(id)
     }
@@ -876,6 +921,419 @@ mod tests {
             ]
         );
         assert!(live.records.stale_rows() < 8);
+    }
+
+    // ---- In place, compared with a full build -------------------------------
+
+    /// A file or folder of the made-up drive in [`World`].
+    #[derive(Clone, Debug)]
+    struct Node {
+        is_dir: bool,
+        /// (folder record, name); a folder has exactly one.
+        names: Vec<(u64, String)>,
+        size: u32,
+        modified: u32,
+    }
+
+    /// A small drive that changes at random, the way NTFS allows: names
+    /// move between folders, files gain and lose names, record numbers are
+    /// reused, and only empty folders are deleted.
+    struct World {
+        nodes: std::collections::BTreeMap<u64, Node>,
+        free: Vec<u64>,
+        next: u64,
+        count: u32,
+        dice: u64,
+    }
+
+    const WORDS: [&str; 8] = [
+        "report", "invoice", "photo", "notes", "draft", "2026", "src", "budget",
+    ];
+    const EXTS: [&str; 4] = ["txt", "pdf", "jpg", "rs"];
+
+    impl World {
+        fn new(seed: u64) -> Self {
+            World {
+                nodes: std::collections::BTreeMap::new(),
+                free: Vec::new(),
+                next: 40,
+                count: 0,
+                dice: seed,
+            }
+        }
+
+        fn roll(&mut self, sides: usize) -> usize {
+            self.dice ^= self.dice << 13;
+            self.dice ^= self.dice >> 7;
+            self.dice ^= self.dice << 17;
+            (self.dice % sides as u64) as usize
+        }
+
+        fn time(&mut self) -> u32 {
+            1_790_000_000 - self.roll(900) as u32 * 86_400 / 2
+        }
+
+        fn bytes(node: &Node) -> Vec<u8> {
+            let mut attributes = vec![changed_at(node.modified)];
+            for (folder, name) in &node.names {
+                attributes.push(name_attribute(*folder, name, 1));
+            }
+            if !node.is_dir {
+                // Small files keep their data inside the record, as on a
+                // real drive; larger ones keep it in clusters elsewhere.
+                attributes.push(if node.size <= 200 {
+                    data_inside(node.size)
+                } else {
+                    data_outside(0, u64::from(node.size), &run(30, 100))
+                });
+            }
+            record(if node.is_dir { FOLDER } else { IN_USE }, None, &attributes)
+        }
+
+        fn folders(&self) -> Vec<u64> {
+            let mut folders = vec![ROOT];
+            folders.extend(self.nodes.iter().filter(|(_, n)| n.is_dir).map(|(&r, _)| r));
+            folders
+        }
+
+        fn of_kind(&self, is_dir: bool) -> Vec<u64> {
+            self.nodes
+                .iter()
+                .filter(|(_, n)| n.is_dir == is_dir)
+                .map(|(&r, _)| r)
+                .collect()
+        }
+
+        /// Whether `folder` is `ancestor` or inside it.
+        fn inside(&self, mut folder: u64, ancestor: u64) -> bool {
+            for _ in 0..=self.nodes.len() {
+                if folder == ancestor {
+                    return true;
+                }
+                match self.nodes.get(&folder) {
+                    Some(node) => folder = node.names[0].0,
+                    None => return false,
+                }
+            }
+            true
+        }
+
+        fn new_name(&mut self, is_dir: bool) -> String {
+            self.count += 1;
+            let word = WORDS[self.roll(WORDS.len())];
+            if is_dir {
+                format!("{word} {}", self.count)
+            } else {
+                let ext = EXTS[self.roll(EXTS.len())];
+                format!("{word}-{}.{ext}", self.count)
+            }
+        }
+
+        fn new_record(&mut self) -> u64 {
+            if !self.free.is_empty() && self.roll(3) == 0 {
+                let at = self.roll(self.free.len());
+                return self.free.swap_remove(at);
+            }
+            self.next += 1;
+            self.next
+        }
+
+        /// Make one change. Returns the records that changed.
+        fn change(&mut self) -> Vec<u64> {
+            let folders = self.folders();
+            let files = self.of_kind(false);
+            let dirs = self.of_kind(true);
+            let mut changed = Vec::new();
+            match self.roll(10) {
+                0 | 1 => {
+                    let is_dir = self.roll(3) == 0;
+                    let record = self.new_record();
+                    let folder = folders[self.roll(folders.len())];
+                    let name = self.new_name(is_dir);
+                    let node = Node {
+                        is_dir,
+                        names: vec![(folder, name)],
+                        size: self.roll(5_000) as u32,
+                        modified: self.time(),
+                    };
+                    self.nodes.insert(record, node);
+                    changed.push(record);
+                    // NTFS changes the folder too.
+                    if let Some(parent) = self.nodes.get_mut(&folder) {
+                        parent.modified += 1;
+                        changed.push(folder);
+                    }
+                }
+                2 if !files.is_empty() => {
+                    let record = files[self.roll(files.len())];
+                    let (size, modified) = (self.roll(90_000) as u32, self.time());
+                    let node = self.nodes.get_mut(&record).unwrap();
+                    node.size = size;
+                    node.modified = modified;
+                    changed.push(record);
+                }
+                3 => {
+                    let all: Vec<u64> = self.nodes.keys().copied().collect();
+                    if all.is_empty() {
+                        return changed;
+                    }
+                    let record = all[self.roll(all.len())];
+                    let is_dir = self.nodes[&record].is_dir;
+                    let name = self.new_name(is_dir);
+                    let which = self.roll(self.nodes[&record].names.len());
+                    self.nodes.get_mut(&record).unwrap().names[which].1 = name;
+                    changed.push(record);
+                }
+                4 | 5 => {
+                    let all: Vec<u64> = self.nodes.keys().copied().collect();
+                    if all.is_empty() {
+                        return changed;
+                    }
+                    let record = all[self.roll(all.len())];
+                    let target = folders[self.roll(folders.len())];
+                    if self.nodes[&record].is_dir && self.inside(target, record) {
+                        return changed;
+                    }
+                    let which = self.roll(self.nodes[&record].names.len());
+                    self.nodes.get_mut(&record).unwrap().names[which].0 = target;
+                    changed.push(record);
+                }
+                6 if !files.is_empty() => {
+                    let record = files[self.roll(files.len())];
+                    self.nodes.remove(&record);
+                    self.free.push(record);
+                    changed.push(record);
+                }
+                7 if !dirs.is_empty() => {
+                    let record = dirs[self.roll(dirs.len())];
+                    let empty = !self
+                        .nodes
+                        .values()
+                        .any(|n| n.names.iter().any(|&(folder, _)| folder == record));
+                    if empty {
+                        self.nodes.remove(&record);
+                        self.free.push(record);
+                        changed.push(record);
+                    }
+                }
+                8 if !files.is_empty() => {
+                    let record = files[self.roll(files.len())];
+                    if self.nodes[&record].names.len() < 3 {
+                        let folder = folders[self.roll(folders.len())];
+                        let name = self.new_name(false);
+                        self.nodes
+                            .get_mut(&record)
+                            .unwrap()
+                            .names
+                            .push((folder, name));
+                        changed.push(record);
+                    }
+                }
+                9 if !files.is_empty() => {
+                    let record = files[self.roll(files.len())];
+                    let node = self.nodes.get_mut(&record).unwrap();
+                    if node.names.len() > 1 {
+                        node.names.pop();
+                        changed.push(record);
+                    }
+                }
+                _ => {}
+            }
+            changed
+        }
+
+        fn write(&self, drive: &mut FakeDrive, records: &[u64]) {
+            for &record in records {
+                match self.nodes.get(&record) {
+                    Some(node) => drive.write(record, Self::bytes(node), NOW),
+                    None => drive.delete(record, NOW),
+                }
+            }
+        }
+
+        fn records(&self) -> VolumeRecords {
+            let mut records = VolumeRecords::new();
+            for (&record, node) in &self.nodes {
+                for (folder, name) in &node.names {
+                    records.push_dated(
+                        record,
+                        *folder,
+                        name,
+                        node.is_dir,
+                        if node.is_dir { 0 } else { u64::from(node.size) },
+                        node.modified,
+                    );
+                }
+            }
+            records
+        }
+    }
+
+    type Listing = Vec<(String, bool, Option<u64>, Option<u32>)>;
+
+    fn everything(index: &Index) -> Listing {
+        let mut found: Listing = (0..index.len() as EntryId)
+            .filter(|&id| !index.is_removed(id))
+            .map(|id| {
+                (
+                    index.path(id).unwrap(),
+                    index.kind(id) == Some(crate::Kind::Dir),
+                    index.size(id),
+                    index.modified(id),
+                )
+            })
+            .collect();
+        found.sort();
+        found
+    }
+
+    /// Every match with its score, in an order that does not depend on
+    /// entry ids.
+    fn scored(index: &Index, query: &crate::Query) -> (usize, Vec<(u32, String)>) {
+        let (total, ranked) = index.ranked(query, usize::MAX);
+        let mut found: Vec<(u32, String)> = ranked
+            .into_iter()
+            .map(|(score, id)| (score, index.path(id).unwrap()))
+            .collect();
+        found.sort();
+        (total, found)
+    }
+
+    /// The index followed in place must be the one a full build of the
+    /// same records gives, down to every score.
+    fn same_as_a_full_build(live: &mut Live<&mut FakeDrive>, queries: &[String]) {
+        let (built, built_stats) = crate::ntfs::build_index("/", live.records()).unwrap();
+        live.index().unwrap();
+        assert_eq!(live.stats(), built_stats);
+        let index = live.index().unwrap();
+        assert_eq!(everything(index), everything(&built));
+        for text in queries {
+            for scope in [crate::Scope::Smart, crate::Scope::Path] {
+                let query = crate::Query::parse(text).with_scope(scope);
+                assert_eq!(
+                    scored(index, &query),
+                    scored(&built, &query),
+                    "{text} {scope:?}"
+                );
+            }
+        }
+    }
+
+    fn queries_for(world: &World) -> Vec<String> {
+        let mut queries: Vec<String> = [
+            "report",
+            "ext:pdf",
+            "src 2026",
+            "notes ext:txt",
+            "e",
+            "budget 1",
+            "photo-1",
+        ]
+        .map(String::from)
+        .to_vec();
+        // A piece of a few names that are on the drive now.
+        for node in world.nodes.values().step_by(7).take(4) {
+            let name = &node.names[0].1;
+            let end = name.char_indices().nth(4).map_or(name.len(), |(at, _)| at);
+            queries.push(name[..end].to_owned());
+        }
+        queries
+    }
+
+    #[test]
+    fn in_place_gives_the_same_index_as_a_full_build() {
+        for seed in [
+            0x9E37_79B9_7F4A_7C15,
+            0x1234_5678_9ABC_DEF1,
+            0xDEAD_BEEF_0BAD_F00D,
+        ] {
+            let mut world = World::new(seed);
+            let mut drive = FakeDrive::default();
+            for _ in 0..60 {
+                let changed = world.change();
+                world.write(&mut drive, &changed);
+            }
+            // The full read happened just now; the journal so far is old.
+            drive.journal.clear();
+            let records = world.records();
+            let mut live = Live::start(&mut drive, records, "/", NOW).unwrap();
+
+            for round in 0..250 {
+                let mut changed = Vec::new();
+                for _ in 0..=(round % 5) {
+                    changed.extend(world.change());
+                }
+                world.write(live.volume, &changed);
+                live.poll().unwrap();
+                same_as_a_full_build(&mut live, &queries_for(&world));
+            }
+            // Every change was made in place.
+            assert_eq!(live.full_builds(), 1, "seed {seed:x}");
+            assert!(live.index().unwrap().removed_count() > 100);
+            assert!(world.nodes.len() > 30);
+        }
+    }
+
+    #[test]
+    fn a_folder_that_goes_with_files_still_inside_is_built_afresh() {
+        let (mut drive, records) = drive();
+        let mut live = follow(&mut drive, records);
+        // NTFS does not allow this, but damaged data or a racing read can
+        // look like it.
+        live.volume.delete(DOCS, NOW);
+        live.poll().unwrap();
+        same_as_a_full_build(&mut live, &["a".to_owned()]);
+        assert_eq!(listing(&mut live), [entry("/notes.txt", 9)]);
+        assert_eq!(live.full_builds(), 2);
+        assert_eq!(live.stats().unreachable, 1);
+    }
+
+    #[test]
+    fn a_file_waits_for_its_folder() {
+        let (mut drive, records) = drive();
+        let mut live = follow(&mut drive, records);
+        // Its folder, record 70, is not on the drive yet.
+        live.volume.write(40, file(70, "early.txt", 3), NOW);
+        live.poll().unwrap();
+        same_as_a_full_build(&mut live, &["early".to_owned()]);
+        assert_eq!(live.stats().unreachable, 1);
+
+        live.volume.write(70, folder(DOCS, "Later"), NOW);
+        live.poll().unwrap();
+        same_as_a_full_build(&mut live, &["early".to_owned()]);
+        assert!(listing(&mut live).contains(&entry("/Docs/Later/early.txt", 3)));
+        assert_eq!(live.stats().unreachable, 0);
+        assert_eq!(live.full_builds(), 1);
+    }
+
+    #[test]
+    fn a_folder_put_inside_itself_is_left_out_like_a_full_build_does() {
+        let (mut drive, records) = drive();
+        let mut live = follow(&mut drive, records);
+        live.volume.write(60, folder(DOCS, "Inner"), NOW);
+        live.poll().unwrap();
+        // A read that raced with two moves: Docs now claims to be inside
+        // Inner, which is inside Docs.
+        live.volume.write(DOCS, folder(60, "Docs"), NOW);
+        live.poll().unwrap();
+        same_as_a_full_build(&mut live, &["docs".to_owned(), "a".to_owned()]);
+        assert_eq!(listing(&mut live), [entry("/notes.txt", 9)]);
+    }
+
+    #[test]
+    fn builds_afresh_to_free_the_space_of_many_removed_entries() {
+        let (mut drive, records) = drive();
+        let mut live = follow(&mut drive, records);
+        live.rebuild_after(20);
+        for round in 0..30 {
+            live.volume
+                .write(31, file(DOCS, &format!("draft-{round}.txt"), 5), NOW);
+            live.poll().unwrap();
+            // Taken out entries never outnumber the limit by more than one.
+            assert!(live.index().unwrap().removed_count() <= 20);
+        }
+        assert_eq!(live.full_builds(), 2);
+        same_as_a_full_build(&mut live, &["draft".to_owned()]);
     }
 
     #[test]
