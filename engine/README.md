@@ -11,11 +11,12 @@ app itself.
   name that merely contains it, and among equals the file changed most recently wins.
 - **A whole-drive reader for NTFS.** It reads the drive's file table directly instead of walking
   folders, and gets every file's size and every name of a hard-linked file. On a real Windows
-  drive with 1.4 million files and folders the first read took 9 to 14 seconds in eight runs
-  out of nine.
+  drive with 1.4 million files and folders the first read took 9 to 15 seconds in twelve runs
+  out of thirteen.
 - **Following changes.** After the first read the index follows the drive's change journal. A
-  file that is created, renamed, moved, resized or deleted is in the index at the next poll,
-  with no rescan.
+  file that is created, renamed, moved, resized or deleted is in the index at the next poll.
+  Only the entries that changed are touched, so this takes well under a millisecond for most
+  changes, with no rescan and no rebuild.
 - **A saved index.** The index can be written to a file. The next start loads it and catches up
   from the change journal instead of reading the drive: about a second on the same drive.
 - **An image reader.** The same code indexes an NTFS volume saved as an image file, on any
@@ -24,8 +25,7 @@ app itself.
   Linux and needs no special rights.
 - **A command-line tool** to try all of this and to run the benchmark.
 
-Not built yet: updating the index in place when a file changes (today it is rebuilt, which
-takes most of a second on a big drive).
+Not built yet: the app itself (a window to search from) and folder sizes for the disk map.
 
 ## Try it
 
@@ -158,6 +158,35 @@ move, a second name, a new size and a delete, and a journal line that is read tw
 harm. Renaming a folder touches one record; everything inside follows because children point
 to their folder by number.
 
+### Updating the index in place
+
+`src/mirror.rs` turns each changed record into changed index entries, instead of building the
+index again (which takes most of a second on a big drive):
+
+- A file that was written to keeps its entry. Only its size and time change.
+- A file or folder that was created, renamed or moved gets a new entry, and its old entry is
+  taken out. When a folder is renamed or moved, what is inside it follows in one pass over the
+  index.
+- A file whose folder is not in the index yet waits until the folder appears, which is what a
+  full build would do too.
+- Anything it does not expect, such as a folder that disappears while it still holds files,
+  makes it build the index afresh instead of guessing.
+
+The search used to rely on every folder coming before its contents in the index. A file moved
+into a new folder now comes before that folder, so the search walks up from such a file once
+per search and keeps the answer.
+
+Entries that were taken out stay in memory until an eighth of the index, and at least 65,536
+entries, has been taken out. Then the index is built afresh to free them.
+
+To test this, a model of a small drive makes thousands of random changes the way NTFS allows:
+files and folders are created, renamed, moved, resized, linked under a second name and deleted,
+and record numbers are reused. After every poll, the index updated in place must be the same as
+a full build of the same records, down to the score of every search result. The test was also
+checked against three deliberate mistakes in the code; it caught each one.
+
+### The first read
+
 The first read has a gap of its own: the table is read below the file system, so a file saved
 a few seconds earlier may not be in the table on disk yet. To close it, every record the
 journal mentions from two minutes before the read began is looked at again once the read is
@@ -181,9 +210,11 @@ watching, changes more files, and starts again from the saved index.
 
 Things to know:
 
-- A change is searchable after the index is rebuilt, which took 0.7 to 1.0 seconds on the test
-  drive. That is fine as a background step, but updating the index in place is the better
-  design and comes next.
+- Most changes take microseconds. Renaming or moving a folder, or deleting the newest file on
+  the drive, costs one pass over the index: 1 to 12 ms on a made-up drive of 1.1 million
+  entries (see the benchmark below).
+- If a change cannot be made in place, the index is built afresh: 0.7 to 1.0 s on the test
+  drive. None of the CI runs so far needed it.
 - A drive changed by another system that does not write the journal (Linux writing to an NTFS
   drive, for example) will have changes the saved index does not know about.
 - Windows keeps a limited amount of journal. After a long time away on a busy drive the journal
@@ -196,27 +227,31 @@ Things to know:
 Measured in CI on GitHub's hosted Windows runner (release build), on its C: drive: NTFS, about
 1.2 million file names and 208,500 folders. Each run is on a separate machine.
 
-Reading the whole drive (`drive C`), nine runs:
+Reading the whole drive (`drive C`), thirteen runs:
 
 | | First read | Read again |
 | --- | ---: | ---: |
-| Reading the file table off the drive | 8.3 to 13.3 s in eight runs, 3.4 s in one | 3.2 to 5.8 s |
+| Reading the file table off the drive | 8.3 to 14.2 s in twelve runs, 3.4 s in one | 3.2 to 5.8 s |
 | Arranging the records into the index | 0.7 to 1.0 s | 0.7 to 1.0 s |
-| **Total** | **9.0 to 14.2 s** in eight runs, 4.3 s in one | **4.0 to 6.5 s** |
+| **Total** | **9.0 to 15.0 s** in twelve runs, 4.3 s in one | **4.0 to 6.5 s** |
 
 The one fast first read was as quick as a second read, so that runner had most likely read
-the table before the test began. The index holds 110 MB of memory, and a ranked search for
+the table before the test began. The index holds 111 MB of memory, and a ranked search for
 `system32` (629 matches) took 5 to 8 ms.
 
-Following changes and starting from a saved index (`watch C --saved`), four or five runs each. The
-machines differ in speed, so these are ranges:
+Following changes and starting from a saved index (`watch C --saved`). The machines differ in
+speed, so these are ranges:
 
 | | |
 | --- | ---: |
-| Taking in a handful of changed files | 0.1 to 0.3 ms |
-| Rebuilding the index so they can be searched | 0.7 to 1.0 s |
-| Saving the index (a 75 MB file) | 0.14 to 0.31 s |
-| Starting from the saved index, catching up included | 0.8 to 1.2 s over eight starts |
+| Taking in 2 to 13 changed files, index included (one run, eight polls) | 0.1 to 4.4 ms, and 22 ms once |
+| Before in-place updates: rebuilding the whole index after each change | 0.7 to 1.0 s |
+| Saving the index (a 75 MB file) | 0.14 to 0.37 s |
+| Starting from the saved index, catching up included | 0.8 to 1.2 s in every start so far |
+
+The eight polls were a new file, its rename, a move into a new folder, a rename of that folder,
+and deleting it all, while the rest of Windows went on with its own changes. The 22 ms was the
+first poll, with 13 changes; renaming the folder took 1.7 ms.
 
 The start from the saved index was timed right after the file was written, so Windows still had
 it in memory, and only a few files had changed in between. A start after a restart, or after a
@@ -253,6 +288,24 @@ What ranking costs, measured against the unranked search on the same machine: mo
 within a tenth of what they took before. The two with the most matches pay more: `ext:jpg` went
 from 1.2 to 3.6 ms, and the single letter `e` from 5.7 to 11.7 ms.
 
+Changes made in place on the same made-up drive, 50 of each. This was measured on a later day on
+the same kind of VM, which ran the same searches 1.5 to 2 times slower that day, so compare
+these rows with each other rather than with the searches above:
+
+| Change | Median | Slowest of 50 |
+| --- | ---: | ---: |
+| Save a file (new size and time) | 0.000 ms | 0.001 ms |
+| Add a file | 0.000 ms | 5.9 ms |
+| Rename a file | 0.001 ms | 0.010 ms |
+| Delete the newest file | 1.4 ms | 2.9 ms |
+| Rename a folder | 1.2 ms | 1.6 ms |
+| Move a folder one level deeper | 8.2 ms | 11.9 ms |
+
+Adding a file is slow only when the index has to grow its storage, which it does a sixteenth
+at a time. Deleting the newest file means finding the newest time again, which is one pass.
+Renaming a folder moves its contents in one pass, and moving it deeper also works out every
+entry's depth again.
+
 Your machine will give different numbers.
 
 ## Checks
@@ -265,7 +318,6 @@ cargo test
 
 ## What comes next
 
-1. Update the index in place when a file changes, instead of rebuilding it.
-2. The app window: a search box and results list on top of this engine.
-3. Add up folder sizes, which the disk map needs.
-4. Measure all of it on a PC with a local SSD.
+1. The app window: a search box and results list on top of this engine.
+2. Add up folder sizes, which the disk map needs.
+3. Measure all of it on a PC with a local SSD.
