@@ -5,6 +5,10 @@
 //! and documents with dates in their names. The same size always produces
 //! the same tree.
 
+use std::collections::HashMap;
+use std::hint::black_box;
+use std::time::{Duration, Instant};
+
 use crate::index::{BuildError, EntryId, Index, IndexBuilder, Kind};
 
 const MONTHS: [&str; 12] = [
@@ -231,6 +235,172 @@ fn paperwork(
         )?;
     }
     Ok(24)
+}
+
+/// Run `step` `rounds` times and note how long its timed part took.
+fn measure(
+    times: &mut Vec<ChangeTime>,
+    label: &'static str,
+    rounds: usize,
+    index: &mut Index,
+    mut step: impl FnMut(&mut Index, usize) -> Result<Duration, BuildError>,
+) -> Result<(), BuildError> {
+    let mut taken: Vec<Duration> = (0..rounds)
+        .map(|round| step(index, round))
+        .collect::<Result<_, _>>()?;
+    taken.sort();
+    times.push(ChangeTime {
+        label,
+        median: taken[taken.len() / 2],
+        slowest: taken[taken.len() - 1],
+    });
+    Ok(())
+}
+
+/// How long one kind of change made in place took.
+#[derive(Debug, Clone)]
+pub struct ChangeTime {
+    pub label: &'static str,
+    pub median: Duration,
+    pub slowest: Duration,
+}
+
+/// Time changes made to the index in place, the way following a drive
+/// makes them, on a made-up drive with at least `files` files. Each kind is
+/// repeated `rounds` times.
+pub fn time_changes(files: usize, rounds: usize) -> Result<(usize, Vec<ChangeTime>), BuildError> {
+    let mut index = build(files)?;
+    let entries = index.count();
+    let rounds = rounds.max(1);
+
+    let live = |index: &Index, kind: Kind| -> Vec<EntryId> {
+        (0..index.len() as EntryId)
+            .filter(|&id| index.kind(id) == Some(kind) && index.parent(id).is_some())
+            .collect()
+    };
+    let files_now = live(&index, Kind::File);
+    // Folders that hold something, and are not at the top.
+    let mut busy = vec![0u32; index.len()];
+    for id in 0..index.len() as EntryId {
+        if let Some(parent) = index.parent(id) {
+            busy[parent as usize] += 1;
+        }
+    }
+    let folders: Vec<EntryId> = live(&index, Kind::Dir)
+        .into_iter()
+        .filter(|&id| {
+            busy[id as usize] > 0 && index.parent(id).and_then(|p| index.parent(p)).is_some()
+        })
+        .collect();
+    let pick = |list: &[EntryId], round: usize| list[(round * 7_919) % list.len()];
+
+    let mut times: Vec<ChangeTime> = Vec::new();
+    measure(
+        &mut times,
+        "save a file",
+        rounds,
+        &mut index,
+        |index, round| {
+            let file = pick(&files_now, round);
+            let started = Instant::now();
+            index.update_entry(black_box(file), round as u64, NEWEST - 3_600);
+            Ok(started.elapsed())
+        },
+    )?;
+    measure(
+        &mut times,
+        "add a file",
+        rounds,
+        &mut index,
+        |index, round| {
+            let folder = pick(&folders, round);
+            let name = format!("added-{round}.txt");
+            let started = Instant::now();
+            index.add_entry(folder, black_box(&name), Kind::File, 10, NEWEST - 7_200)?;
+            Ok(started.elapsed())
+        },
+    )?;
+    measure(
+        &mut times,
+        "rename a file",
+        rounds,
+        &mut index,
+        |index, round| {
+            let file = pick(&files_now, round + 1_000);
+            let (Some(folder), Some(size)) = (index.parent(file), index.size(file)) else {
+                return Ok(Duration::ZERO);
+            };
+            let name = format!("renamed-{round}.txt");
+            let started = Instant::now();
+            index.add_entry(folder, &name, Kind::File, size, NEWEST - 7_200)?;
+            index.remove_entry(file);
+            Ok(started.elapsed())
+        },
+    )?;
+    measure(
+        &mut times,
+        "delete the newest file",
+        rounds,
+        &mut index,
+        |index, round| {
+            // Newer than anything else, so taking it out means finding the
+            // newest time again.
+            let folder = pick(&folders, round);
+            let newest = index.add_entry(
+                folder,
+                "just-made.tmp",
+                Kind::File,
+                1,
+                NEWEST + 1 + round as u32,
+            )?;
+            let started = Instant::now();
+            index.remove_entry(newest);
+            Ok(started.elapsed())
+        },
+    )?;
+    measure(
+        &mut times,
+        "rename a folder",
+        rounds,
+        &mut index,
+        |index, round| {
+            let old = pick(&folders, round);
+            let Some(parent) = index.parent(old) else {
+                return Ok(Duration::ZERO);
+            };
+            let name = format!("renamed folder {round}");
+            let started = Instant::now();
+            let new = index.add_entry(parent, &name, Kind::Dir, 0, NEWEST - 7_200)?;
+            index.remove_entry(old);
+            index.move_children(&HashMap::from([(old, new)]));
+            Ok(started.elapsed())
+        },
+    )?;
+    let folders_now = live(&index, Kind::Dir);
+    measure(
+        &mut times,
+        "move a folder one level deeper",
+        rounds,
+        &mut index,
+        |index, round| {
+            let old = pick(&folders_now, round + 5_000);
+            // Into a new folder next to it.
+            let Some(parent) = index.parent(old) else {
+                return Ok(Duration::ZERO);
+            };
+            let Some(name) = index.name(old).map(str::to_owned) else {
+                return Ok(Duration::ZERO);
+            };
+            let holder = index.add_entry(parent, &format!("holder {round}"), Kind::Dir, 0, 0)?;
+            let started = Instant::now();
+            let new = index.add_entry(holder, &name, Kind::Dir, 0, NEWEST - 7_200)?;
+            index.remove_entry(old);
+            index.move_children(&HashMap::from([(old, new)]));
+            index.recompute_depths();
+            Ok(started.elapsed())
+        },
+    )?;
+    Ok((entries, times))
 }
 
 #[cfg(test)]

@@ -12,6 +12,7 @@
 pub mod index;
 pub mod live;
 pub mod mft;
+mod mirror;
 pub mod ntfs;
 pub mod query;
 pub mod scan;
