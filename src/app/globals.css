@@ -215,7 +215,8 @@ main > .hero {
 
 .demo-field::placeholder {
   color: var(--ink-soft);
-  opacity: 0.8;
+  /* Full strength: at 0.8 the placeholder fell below 4.5:1 on white. */
+  opacity: 1;
 }
 
 .demo-field:focus-visible {
