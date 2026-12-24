@@ -104,13 +104,23 @@ export function highlight(text: string, terms: readonly string[]): Segment[] {
 
 const UNITS = ["B", "KB", "MB", "GB", "TB"] as const;
 
+/** Digits after the point for a value already in its unit: none for bytes or from 100 up. */
+function digitsFor(value: number, unit: number): number {
+  return unit === 0 || value >= 100 ? 0 : 1;
+}
+
+/** A readable size such as "1.5 KB". The unit and digits are picked from the rounded value. */
 export function formatSize(bytes: number): string {
   let value = bytes;
   let unit = 0;
-  while (value >= 1024 && unit < UNITS.length - 1) {
+  for (;;) {
+    const rounded = Number(value.toFixed(digitsFor(value, unit)));
+    if (rounded < 1024 || unit === UNITS.length - 1) break;
     value /= 1024;
     unit++;
   }
-  const digits = unit === 0 || value >= 100 ? 0 : 1;
+  // 99.96 rounds to 100.0, which should be written as 100.
+  let digits = digitsFor(value, unit);
+  if (digits > 0 && Number(value.toFixed(digits)) >= 100) digits = 0;
   return `${value.toFixed(digits)} ${UNITS[unit]}`;
 }

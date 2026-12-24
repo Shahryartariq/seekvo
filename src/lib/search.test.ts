@@ -114,6 +114,21 @@ describe("formatSize", () => {
     expect(formatSize(4.2 * 1024 ** 3)).toBe("4.2 GB");
   });
 
+  it("moves to the next unit when rounding reaches 1024", () => {
+    expect(formatSize(1024 * 1024 - 1)).toBe("1.0 MB");
+    expect(formatSize(1023)).toBe("1023 B");
+    expect(formatSize(1024)).toBe("1.0 KB");
+  });
+
+  it("drops the decimal when rounding reaches 100", () => {
+    expect(formatSize(99.96 * 1024)).toBe("100 KB");
+    expect(formatSize(99.94 * 1024)).toBe("99.9 KB");
+  });
+
+  it("handles zero and the largest unit", () => {
+    expect(formatSize(0)).toBe("0 B");
+    expect(formatSize(5 * 1024 ** 5)).toBe("5120 TB");
+  });
 });
 
 describe("sample files", () => {
