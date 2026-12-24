@@ -14,7 +14,13 @@ export type SearchResult = {
 
 export type Segment = { text: string; hit: boolean };
 
-/** Turn what the person typed into words and an optional `ext:` filter. */
+/**
+ * Turn what the person typed into words and an optional `ext:` filter.
+ *
+ * Like the engine's parser (`engine/src/query.rs`), a word with a path separator in it is split
+ * into one word per path part, so `notes\todo` and `notes/todo` both mean "notes" and "todo".
+ * Repeated words are dropped.
+ */
 export function parseQuery(raw: string): Query {
   const terms: string[] = [];
   let ext: string | null = null;
@@ -25,7 +31,9 @@ export function parseQuery(raw: string): Query {
       if (value) ext = value;
       continue;
     }
-    terms.push(word);
+    for (const part of word.split(/[\\/]/)) {
+      if (part && !terms.includes(part)) terms.push(part);
+    }
   }
   return { terms, ext };
 }
