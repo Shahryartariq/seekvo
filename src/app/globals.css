@@ -219,9 +219,16 @@ main > .hero {
   opacity: 1;
 }
 
+/*
+ * A pink ring with a pine edge: pink alone is under 2:1 on white. The outline is transparent so
+ * it shows only in high-contrast mode, which removes box shadows.
+ */
 .demo-field:focus-visible {
-  outline: none;
-  box-shadow: 0 0 0 5px var(--mark);
+  outline: 3px solid transparent;
+  outline-offset: 3px;
+  box-shadow:
+    0 0 0 4px var(--mark),
+    0 0 0 6px var(--ink);
 }
 
 .demo-examples {
