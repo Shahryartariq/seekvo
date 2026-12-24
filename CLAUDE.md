@@ -15,13 +15,14 @@ Package manager: npm.
 - `npm run lint`: lint
 - `npm run typecheck`: type-check
 - `npm test`: unit tests
+- `npm run test:e2e`: browser tests (Playwright), against the production build, so run `npm run build` first
 - `cargo test` (inside `engine/`): engine tests
 - `cargo clippy` and `cargo fmt` (inside `engine/`): lint and format the engine
 
 ## Rules
 
 - Never commit to `main`. Work on a branch and open a pull request.
-- Before opening a pull request, run `npm run lint`, `npm run typecheck` and `npm test`. CI runs on every pull request.
+- Before opening a pull request, run `npm run lint`, `npm run typecheck`, `npm test`, `npm run build` and `npm run test:e2e`. CI runs on every pull request.
 - Write commit messages and pull request titles as one plain sentence that says what changed.
 - Never commit secrets or `.env` files.
 - This is Next.js 16. Read the matching guide in `node_modules/next/dist/docs/` before writing Next.js code; do not rely on older Next.js habits.
