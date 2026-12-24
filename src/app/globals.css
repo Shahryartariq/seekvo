@@ -126,6 +126,26 @@ h3 {
   color: var(--ink-soft);
 }
 
+/* Shown only when it has keyboard focus. */
+.skip {
+  position: absolute;
+  top: 0.75rem;
+  left: 0.75rem;
+  z-index: 1;
+  padding: 0.6rem 1rem;
+  border-radius: 0.5rem;
+  background: var(--ink);
+  color: var(--on-ink);
+  font-weight: 650;
+  text-decoration: none;
+  transform: translateY(-200%);
+}
+
+.skip:focus-visible {
+  transform: none;
+  outline-color: var(--mark);
+}
+
 /* Page frame */
 
 .top {

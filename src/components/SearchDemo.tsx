@@ -58,7 +58,7 @@ export function SearchDemo() {
   }
 
   return (
-    <div className="demo">
+    <div className="demo" id="demo">
       <label className="demo-label" htmlFor="demo-query">
         Try it on a sample drive
       </label>

@@ -46,6 +46,9 @@ function WinPath({ value }: { value: string }) {
 export default function Home() {
   return (
     <>
+      <a className="skip" href="#demo">
+        Skip to the demo
+      </a>
       <header className="top wrap">
         <p className="wordmark">Seekvo</p>
         <a href={REPO_URL}>GitHub</a>
