@@ -1,7 +1,6 @@
 import type { MetadataRoute } from "next";
-
-const siteUrl = process.env.SITE_URL ?? "https://seekvo.vercel.app";
+import { SITE_URL } from "@/lib/site";
 
 export default function sitemap(): MetadataRoute.Sitemap {
-  return [{ url: siteUrl, changeFrequency: "monthly", priority: 1 }];
+  return [{ url: SITE_URL, changeFrequency: "monthly", priority: 1 }];
 }
