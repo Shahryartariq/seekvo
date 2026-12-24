@@ -39,7 +39,8 @@ With no words, drive, watch, image and scan only print the index numbers.
 Search words:
   All words must match, in any order and any letter case.
   ext:pdf keeps only files with that extension.
-  --path also lists everything inside a folder whose name matches.";
+  --path also lists everything inside a folder whose name matches.
+  Anything else starting with -- is refused as an unknown option.";
 
 /// Why the tool stopped.
 enum Stop {
@@ -125,6 +126,10 @@ fn parse_target<'a>(args: &'a [String], what: &str) -> Result<Target<'a>, Stop> 
                     _ => return Err(Stop::Usage("--reader needs table or records".to_owned())),
                 }
             }
+            // A mistyped option would otherwise be searched for as a word.
+            other if other.starts_with("--") => {
+                return Err(Stop::Usage(format!("unknown option: {other}")));
+            }
             other if place.is_none() => place = Some(other),
             other => words.push(other),
         }
@@ -139,10 +144,14 @@ fn parse_target<'a>(args: &'a [String], what: &str) -> Result<Target<'a>, Stop> 
     })
 }
 
-/// Accept "C", "c:" and "C:\".
+/// Accept "C", "c:" and "C:\". Only A to Z are drive letters.
 fn drive_letter(place: &str) -> Result<char, Stop> {
-    match place.trim_end_matches(['\\', '/']).trim_end_matches(':') {
-        one if one.chars().count() == 1 => one.chars().next(),
+    let mut chars = place
+        .trim_end_matches(['\\', '/'])
+        .trim_end_matches(':')
+        .chars();
+    match (chars.next(), chars.next()) {
+        (Some(letter), None) if letter.is_ascii_alphabetic() => Some(letter),
         _ => None,
     }
     .map(|letter| letter.to_ascii_uppercase())
@@ -534,4 +543,101 @@ fn group(number: usize) -> String {
         out.push(digit);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(words: &[&str]) -> Vec<String> {
+        words.iter().map(|word| (*word).to_owned()).collect()
+    }
+
+    fn usage_message(outcome: Result<impl Sized, Stop>) -> String {
+        match outcome {
+            Err(Stop::Usage(message)) => message,
+            Err(Stop::Failed(message)) => panic!("expected a usage error, got: {message}"),
+            Ok(_) => panic!("expected a usage error, got success"),
+        }
+    }
+
+    #[test]
+    fn reads_a_drive_letter_written_in_any_usual_way() {
+        for place in ["C", "c", "c:", "C:\\", "c:/", "Z:"] {
+            let letter = drive_letter(place).unwrap_or_else(|_| panic!("{place}"));
+            assert!(letter == 'C' || letter == 'Z', "{place}");
+        }
+    }
+
+    #[test]
+    fn refuses_anything_that_is_not_a_drive_letter() {
+        for place in ["1", "1:", "é:", "-", "CD", "", ":", "\\"] {
+            let message = usage_message(drive_letter(place));
+            assert!(
+                message.contains("is not a drive letter"),
+                "{place}: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn reads_the_place_words_and_options() {
+        let all = args(&[
+            "C:", "invoice", "--path", "march", "--limit", "5", "ext:pdf",
+        ]);
+        let target = parse_target(&all, "a drive letter").ok().unwrap();
+        assert_eq!(target.place, "C:");
+        assert_eq!(target.query.terms, ["invoice", "march"]);
+        assert_eq!(target.query.ext.as_deref(), Some("pdf"));
+        assert_eq!(target.query.scope, Scope::Path);
+        assert_eq!(target.limit, 5);
+    }
+
+    #[test]
+    fn refuses_an_unknown_option_instead_of_searching_for_it() {
+        for all in [
+            args(&["C:", "invoice", "--limt", "5"]),
+            args(&["--pathh", "C:"]),
+        ] {
+            let message = usage_message(parse_target(&all, "a drive letter"));
+            assert!(message.contains("unknown option"), "{all:?}: {message}");
+        }
+    }
+
+    #[test]
+    fn refuses_an_option_with_its_value_missing_or_wrong() {
+        for all in [
+            args(&["C:", "--limit"]),
+            args(&["C:", "--limit", "many"]),
+            args(&["C:", "--seconds", "-1"]),
+            args(&["C:", "--saved"]),
+            args(&["C:", "--reader", "fast"]),
+        ] {
+            usage_message(parse_target(&all, "a drive letter"));
+        }
+    }
+
+    #[test]
+    fn needs_a_place() {
+        let message = usage_message(parse_target(&args(&["--path"]), "a folder"));
+        assert!(message.contains("needs a folder"), "{message}");
+    }
+
+    #[test]
+    fn writes_numbers_and_sizes_for_people() {
+        assert_eq!(group(0), "0");
+        assert_eq!(group(999), "999");
+        assert_eq!(group(1_234_567), "1,234,567");
+        assert_eq!(file_size(0), "0 bytes");
+        assert_eq!(file_size(1536), "1.5 KB");
+        assert_eq!(file_size(250 * 1024 * 1024), "250 MB");
+    }
+
+    #[test]
+    fn writes_dates_as_year_month_day() {
+        assert_eq!(date(0), "1970-01-01");
+        assert_eq!(date(951_782_400), "2000-02-29");
+        assert_eq!(date(1_798_156_800), "2026-12-25");
+        assert_eq!(date(u32::MAX), "2106-02-07");
+    }
 }
