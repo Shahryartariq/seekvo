@@ -170,8 +170,8 @@ export default function Home() {
         <section className="wrap stages" aria-labelledby="stages-title">
           <h2 id="stages-title">Where the build stands.</h2>
           <p className="stages-intro">
-            Seekvo is at the design stage. It will be built in this order, and each stage ships
-            when it works.
+            The search engine is written and tested, and the app window around it comes next.
+            Seekvo is being built in this order, and each stage ships when it works.
           </p>
           <ol className="stages-list">
             {STAGES.map((stage) => (
