@@ -1,6 +1,7 @@
 import { DiskMap } from "@/components/DiskMap";
 import { SearchDemo } from "@/components/SearchDemo";
 import { DUPLICATE_GROUPS, RENAME_SUGGESTIONS } from "@/lib/sample-drive";
+import { websiteJsonLd } from "@/lib/site";
 
 const REPO_URL = "https://github.com/Shahryartariq/seekvo";
 
@@ -46,6 +47,11 @@ function WinPath({ value }: { value: string }) {
 export default function Home() {
   return (
     <>
+      <script
+        type="application/ld+json"
+        // Built from fixed text, with `<` escaped: see websiteJsonLd.
+        dangerouslySetInnerHTML={{ __html: websiteJsonLd() }}
+      />
       <a className="skip" href="#demo">
         Skip to the demo
       </a>
