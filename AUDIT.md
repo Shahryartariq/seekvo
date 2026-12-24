@@ -69,24 +69,53 @@ Status is one of: **fixed**, **deferred** (with the reason) or **won't fix**.
 
 | Id | Severity | Location | Problem | Fix | Status |
 | --- | --- | --- | --- | --- | --- |
-| S-01 | medium | `src/lib/search.ts:18` | The demo treats `notes\todo` as one word, so the match it finds has nothing highlighted, and `notes/todo` finds nothing at all. The engine splits words on `\` and `/` (`engine/src/query.rs:34`), so the demo behaves differently from the real thing. | Split words on both separators and drop repeats, as the engine does. | open |
-| S-02 | low | `src/lib/search.ts:99` | `formatSize` rounds after choosing the unit, so 1,048,575 bytes shows as "1024 KB" and 102,359 bytes as "100.0 KB". | Pick the unit and the number of digits from the rounded value. | open |
-| S-03 | critical (dev only) | `package-lock.json` | `cross-spawn` 7.0.0–7.1.0 (command injection on Windows, GHSA-ghv9-86vm-4v8m and others) and `minimatch` 11.0.6–11.0.9 (low). Both come in through ESLint, not the shipped page. | `npm audit fix` (lockfile only). | open |
-| A-01 | medium | `src/app/page.tsx:49` | No skip link. Keyboard users tab through the header link before reaching the search field. | Add a "Skip to the demo" link that appears on focus. | open |
-| A-02 | medium | `src/app/globals.css:196` | The search field's placeholder is 4.15:1 against white (needs 4.5:1). | Drop the 0.8 opacity: 6.65:1. | open |
-| A-03 | medium | `src/app/globals.css:201` | The search field's focus ring is pink on white, 1.92:1 (needs 3:1), and it is a box shadow with `outline: none`, so it disappears in Windows high-contrast mode. | Pink ring with a pine outer edge, and a transparent outline that forced-colors mode turns visible. | open |
-| A-04 | low | `src/components/SearchDemo.tsx:93` | The results list has no name, so a screen reader announces an unnamed list. | Name it "Sample results". | open |
-| C-01 | low | `src/app/page.tsx:170` | "Seekvo is at the design stage" is out of date: the search engine is written and tested. | Say the engine is written and the app window comes next. No download is promised. | open |
-| Q-01 | low | `src/app/layout.tsx:6`, `robots.ts:3`, `sitemap.ts:3` | The site address is worked out in three places. | One `src/lib/site.ts`, with tests for robots and sitemap. | open |
-| SEO-01 | low | `src/app/layout.tsx` | No structured data. Google uses `WebSite` data to show the site name in results. | Add a small `WebSite` JSON-LD block, escaped as the Next.js guide says. | open |
-| F-01 | low | `src/app/` | A missing page shows Next's unstyled default 404 with no way back. | A `not-found.tsx` in the page's own style with a link home. | open |
-| T-01 | medium | repo | No browser tests. Every user flow is checked by hand only. | Playwright tests for every flow, run in CI. | open |
-| E-01 | low | `engine/src/main.rs:143` | `drive 1` or `drive é:` is taken as a drive letter, and the error comes later from Windows. | Accept only A to Z. | open |
-| E-02 | low | `engine/src/main.rs:128` | A mistyped option such as `--limt 5` is silently searched for as the words "--limt" and "5". | Refuse unknown options with the usage text. | open |
-| E-03 | low | `engine/src/snapshot.rs:80`, `mft.rs:494`, `mft.rs:584`, `ntfs.rs:424` | Clippy on current stable Rust (1.100) fails on four `chunks_exact(N)` calls, so the next toolchain bump breaks CI. | Use `as_chunks::<N>()` (stable since 1.88, the crate's minimum). Same results. | open |
+| S-01 | medium | `src/lib/search.ts:18` | The demo treats `notes\todo` as one word, so the match it finds has nothing highlighted, and `notes/todo` finds nothing at all. The engine splits words on `\` and `/` (`engine/src/query.rs:34`), so the demo behaves differently from the real thing. | Split words on both separators and drop repeats, as the engine does. | fixed |
+| S-02 | low | `src/lib/search.ts:99` | `formatSize` rounds after choosing the unit, so 1,048,575 bytes shows as "1024 KB" and 102,359 bytes as "100.0 KB". | Pick the unit and the number of digits from the rounded value. | fixed |
+| S-03 | critical (dev only) | `package-lock.json` | `cross-spawn` 7.0.0–7.1.0 (command injection on Windows, GHSA-ghv9-86vm-4v8m and others) and `minimatch` 11.0.6–11.0.9 (low). Both come in through ESLint, not the shipped page. | `npm audit fix` (lockfile only). | fixed |
+| A-01 | medium | `src/app/page.tsx:49` | No skip link. Keyboard users tab through the header link before reaching the search field. | Add a "Skip to the demo" link that appears on focus. | fixed |
+| A-02 | medium | `src/app/globals.css:196` | The search field's placeholder is 4.15:1 against white (needs 4.5:1). | Drop the 0.8 opacity: 6.65:1. | fixed |
+| A-03 | medium | `src/app/globals.css:201` | The search field's focus ring is pink on white, 1.92:1 (needs 3:1), and it is a box shadow with `outline: none`, so it disappears in Windows high-contrast mode. | Pink ring with a pine outer edge, and a transparent outline that forced-colors mode turns visible. | fixed |
+| A-04 | low | `src/components/SearchDemo.tsx:93` | The results list has no name, so a screen reader announces an unnamed list. | Name it "Sample results". | fixed |
+| C-01 | low | `src/app/page.tsx:170` | "Seekvo is at the design stage" is out of date: the search engine is written and tested. | Say the engine is written and the app window comes next. No download is promised. | fixed |
+| Q-01 | low | `src/app/layout.tsx:6`, `robots.ts:3`, `sitemap.ts:3` | The site address is worked out in three places. | One `src/lib/site.ts`, with tests for robots and sitemap. | fixed |
+| SEO-01 | low | `src/app/layout.tsx` | No structured data. Google uses `WebSite` data to show the site name in results. | Add a small `WebSite` JSON-LD block, escaped as the Next.js guide says. | fixed |
+| F-01 | low | `src/app/` | A missing page shows Next's unstyled default 404 with no way back. | A `not-found.tsx` in the page's own style with a link home. | fixed |
+| T-01 | medium | repo | No browser tests. Every user flow is checked by hand only. | Playwright tests for every flow, run in CI. | fixed |
+| E-01 | low | `engine/src/main.rs:143` | `drive 1` or `drive é:` is taken as a drive letter, and the error comes later from Windows. | Accept only A to Z. | fixed |
+| E-02 | low | `engine/src/main.rs:128` | A mistyped option such as `--limt 5` is silently searched for as the words "--limt" and "5". | Refuse unknown options with the usage text. | fixed |
+| E-03 | low | `engine/src/snapshot.rs:80`, `mft.rs:494`, `mft.rs:584`, `ntfs.rs:424` | Clippy on current stable Rust (1.100) fails on four `chunks_exact(N)` calls, so the next toolchain bump breaks CI. | Use `as_chunks::<N>()` (stable since 1.88, the crate's minimum). Same results. | fixed |
 | P-01 | low | page | TBT 480 ms in a mobile Lighthouse run, mostly React start-up and style/layout. No hot spot in this repo's code: the demo builds 2,394 sample rows once and the DOM has 440 elements. | Deferred: see below. | deferred |
 | SEC-01 | low | `next.config.ts` | No Content-Security-Policy. | Won't fix now: see below. | won't fix |
 | A-05 | low | `src/components/SearchDemo.tsx:89` | The result count (`role="status"`) is announced after every keystroke. | Won't fix: it is short and it is the point of the demo. | won't fix |
+
+Every fixed bug has a test that failed before the fix: S-01 and S-02 in `src/lib/search.test.ts`,
+Q-01 and SEO-01 in `src/lib/site.test.ts`, A-01 to A-04, C-01, SEO-01 and F-01 in `e2e/`,
+E-01 and E-02 in `engine/src/main.rs` and `engine/tests/cli.rs`. E-03 was caught by clippy on
+Rust 1.100; a new test pins the saved-index check value so the change cannot break saved files.
+
+### After the fixes
+
+Checked on the same PC on the same day, from a clean install (`node_modules`, `.next` and
+`engine/target` deleted first).
+
+| Check | Before | After |
+| --- | --- | --- |
+| `npm audit` | 1 critical, 1 low | 0 |
+| Lint, typecheck, build | pass | pass |
+| Site unit tests | 19 pass | 31 pass |
+| Browser tests (desktop and phone) | none | 51 pass, 1 skipped (Tab key on a phone) |
+| Engine `fmt` and `clippy` on 1.97.0 | pass | pass |
+| Engine `clippy` on 1.100 | 4 errors | pass |
+| Engine tests (Windows) | 120 pass | 138 pass |
+| Lighthouse, one mobile run each | 88 / 100 / 100 / 100 | 89 / 100 / 100 / 100 |
+| LCP, TBT, CLS | 1.2 s, 480 ms, 0 | 0.9 s, 440 ms, 0 |
+
+Lighthouse runs vary by tens of milliseconds, so the small change in LCP and TBT is noise: no
+fix here targeted speed. The engine's own benchmark (`bench`, 1.1 million made-up entries) was
+run three times on `main` and three times on this branch, alternating, on this PC (Intel Core
+i5-13500HX, 16 GB, Samsung NVMe SSD): the ranges overlap for every search and every change
+(for example `invoice` 9.5 to 12.4 ms on `main`, 7.6 to 12.3 ms on the branch), so there is no
+measurable difference. These are search timings on a made-up drive, not a real drive read.
 
 ### Reasons for deferred and won't-fix
 
