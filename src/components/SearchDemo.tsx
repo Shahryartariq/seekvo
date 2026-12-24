@@ -90,7 +90,7 @@ export function SearchDemo() {
         {status}
       </p>
 
-      <ol className="demo-results">
+      <ol className="demo-results" aria-label="Sample results">
         {state.hits.map((file) => (
           <li key={file.dir + file.name}>
             <span className="demo-path">
