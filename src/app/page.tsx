@@ -1,6 +1,7 @@
 import { DiskMap } from "@/components/DiskMap";
 import { SearchDemo } from "@/components/SearchDemo";
 import { DUPLICATE_GROUPS, RENAME_SUGGESTIONS } from "@/lib/sample-drive";
+import { websiteJsonLd } from "@/lib/site";
 
 const REPO_URL = "https://github.com/Shahryartariq/seekvo";
 
@@ -46,6 +47,14 @@ function WinPath({ value }: { value: string }) {
 export default function Home() {
   return (
     <>
+      <script
+        type="application/ld+json"
+        // Built from fixed text, with `<` escaped: see websiteJsonLd.
+        dangerouslySetInnerHTML={{ __html: websiteJsonLd() }}
+      />
+      <a className="skip" href="#demo">
+        Skip to the demo
+      </a>
       <header className="top wrap">
         <p className="wordmark">Seekvo</p>
         <a href={REPO_URL}>GitHub</a>
@@ -167,8 +176,8 @@ export default function Home() {
         <section className="wrap stages" aria-labelledby="stages-title">
           <h2 id="stages-title">Where the build stands.</h2>
           <p className="stages-intro">
-            Seekvo is at the design stage. It will be built in this order, and each stage ships
-            when it works.
+            The search engine is written and tested, and the app window around it comes next.
+            Seekvo is being built in this order, and each stage ships when it works.
           </p>
           <ol className="stages-list">
             {STAGES.map((stage) => (

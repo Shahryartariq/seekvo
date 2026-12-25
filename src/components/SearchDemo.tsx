@@ -58,7 +58,7 @@ export function SearchDemo() {
   }
 
   return (
-    <div className="demo">
+    <div className="demo" id="demo">
       <label className="demo-label" htmlFor="demo-query">
         Try it on a sample drive
       </label>
@@ -90,7 +90,7 @@ export function SearchDemo() {
         {status}
       </p>
 
-      <ol className="demo-results">
+      <ol className="demo-results" aria-label="Sample results">
         {state.hits.map((file) => (
           <li key={file.dir + file.name}>
             <span className="demo-path">

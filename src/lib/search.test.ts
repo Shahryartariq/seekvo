@@ -12,6 +12,16 @@ describe("parseQuery", () => {
     expect(parseQuery("ext:.mp4")).toEqual({ terms: [], ext: "mp4" });
   });
 
+  it("splits a word on path separators, like the engine", () => {
+    expect(parseQuery("Notes\\todo")).toEqual({ terms: ["notes", "todo"], ext: null });
+    expect(parseQuery("src/lib/")).toEqual({ terms: ["src", "lib"], ext: null });
+    expect(parseQuery("\\\\ //")).toEqual({ terms: [], ext: null });
+  });
+
+  it("drops repeated words", () => {
+    expect(parseQuery("img IMG img").terms).toEqual(["img"]);
+  });
+
   it("ignores an ext: filter with no value", () => {
     expect(parseQuery("ext:")).toEqual({ terms: [], ext: null });
     expect(isEmpty(parseQuery("ext:"))).toBe(true);
@@ -43,6 +53,20 @@ describe("search", () => {
     expect(total).toBe(60);
     expect(hits.every((hit) => hit.ext === "mp4")).toBe(true);
     expect(search(SAMPLE_FILES, parseQuery("ext:mp"), 1).total).toBe(0);
+  });
+
+  it("finds a file by a path typed with either separator, and highlights it", () => {
+    for (const typed of ["notes\\todo", "notes/todo"]) {
+      const query = parseQuery(typed);
+      const { total, hits } = search(SAMPLE_FILES, query, 8);
+      expect(total).toBe(1);
+      const file = hits[0]!;
+      expect(file.name).toBe("todo.md");
+      const marked = [...highlight(file.dir, query.terms), ...highlight(file.name, query.terms)]
+        .filter((segment) => segment.hit)
+        .map((segment) => segment.text.toLowerCase());
+      expect(marked).toEqual(["notes", "todo"]);
+    }
   });
 
   it("counts every match but returns only the first few", () => {
@@ -88,6 +112,22 @@ describe("formatSize", () => {
     expect(formatSize(1536)).toBe("1.5 KB");
     expect(formatSize(250 * 1024 * 1024)).toBe("250 MB");
     expect(formatSize(4.2 * 1024 ** 3)).toBe("4.2 GB");
+  });
+
+  it("moves to the next unit when rounding reaches 1024", () => {
+    expect(formatSize(1024 * 1024 - 1)).toBe("1.0 MB");
+    expect(formatSize(1023)).toBe("1023 B");
+    expect(formatSize(1024)).toBe("1.0 KB");
+  });
+
+  it("drops the decimal when rounding reaches 100", () => {
+    expect(formatSize(99.96 * 1024)).toBe("100 KB");
+    expect(formatSize(99.94 * 1024)).toBe("99.9 KB");
+  });
+
+  it("handles zero and the largest unit", () => {
+    expect(formatSize(0)).toBe("0 B");
+    expect(formatSize(5 * 1024 ** 5)).toBe("5120 TB");
   });
 });
 

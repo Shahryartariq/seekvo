@@ -421,8 +421,10 @@ pub fn parse_usn_buffer(buffer: &[u8], records: &mut VolumeRecords) -> Option<u6
     for_each_usn_record(buffer, |record| {
         let units = record
             .name
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]));
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| u16::from_le_bytes(pair));
         let is_dir = record.attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
         records.push_utf16(record.file, record.parent, units, is_dir);
     });

@@ -78,7 +78,7 @@ made-up file names, and reports how long each search took.
 - TypeScript in strict mode
 - Hand-written CSS, no UI framework
 - Atkinson Hyperlegible Next and Mono, self-hosted
-- Vitest for tests, ESLint, GitHub Actions for CI
+- Vitest for unit tests, Playwright for browser tests, ESLint, GitHub Actions for CI
 
 ### Run it locally
 
@@ -100,7 +100,14 @@ npm run lint
 npm run typecheck
 npm test
 npm run build
+npm run test:e2e
 ```
+
+The browser tests (`e2e/`) run against the production build, so run `npm run build` first. They
+cover every flow on the page, on a desktop and a phone screen. The first time, install the
+browser they use with `npx playwright install chromium`.
+
+`AUDIT.md` lists what the last full audit found and what was done about each finding.
 
 ## Planned app stack
 

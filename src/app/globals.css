@@ -126,6 +126,26 @@ h3 {
   color: var(--ink-soft);
 }
 
+/* Shown only when it has keyboard focus. */
+.skip {
+  position: absolute;
+  top: 0.75rem;
+  left: 0.75rem;
+  z-index: 1;
+  padding: 0.6rem 1rem;
+  border-radius: 0.5rem;
+  background: var(--ink);
+  color: var(--on-ink);
+  font-weight: 650;
+  text-decoration: none;
+  transform: translateY(-200%);
+}
+
+.skip:focus-visible {
+  transform: none;
+  outline-color: var(--mark);
+}
+
 /* Page frame */
 
 .top {
@@ -195,12 +215,20 @@ main > .hero {
 
 .demo-field::placeholder {
   color: var(--ink-soft);
-  opacity: 0.8;
+  /* Full strength: at 0.8 the placeholder fell below 4.5:1 on white. */
+  opacity: 1;
 }
 
+/*
+ * A pink ring with a pine edge: pink alone is under 2:1 on white. The outline is transparent so
+ * it shows only in high-contrast mode, which removes box shadows.
+ */
 .demo-field:focus-visible {
-  outline: none;
-  box-shadow: 0 0 0 5px var(--mark);
+  outline: 3px solid transparent;
+  outline-offset: 3px;
+  box-shadow:
+    0 0 0 4px var(--mark),
+    0 0 0 6px var(--ink);
 }
 
 .demo-examples {
@@ -590,6 +618,18 @@ main > .follow {
 .button:hover {
   background: var(--mark);
   color: var(--ink);
+}
+
+/* Missing page */
+
+.missing {
+  padding-block: clamp(2rem, 6vw, 4rem) clamp(4rem, 10vw, 7rem);
+}
+
+.missing p {
+  max-width: 34rem;
+  margin-top: 1.25rem;
+  color: var(--ink-soft);
 }
 
 @media (min-width: 40rem) {

@@ -52,6 +52,9 @@ cargo run --release -- image disk.img report ext:pdf
 cargo run --release -- bench
 ```
 
+A drive letter must be A to Z, and an option the tool does not know (anything else starting
+with `--`) is refused with the usage text rather than searched for.
+
 Reading a drive's file table is something Windows only allows administrators to do. The tool
 only reads the drive. The one thing it writes is the saved index, and only to the file you name.
 
@@ -315,6 +318,9 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 ```
+
+`cargo test` also runs the command-line tool itself (`tests/cli.rs`): the usage text, wrong
+command lines, scanning a folder, reading the test NTFS image and a short benchmark.
 
 ## What comes next
 

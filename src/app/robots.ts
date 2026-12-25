@@ -1,10 +1,9 @@
 import type { MetadataRoute } from "next";
-
-const siteUrl = process.env.SITE_URL ?? "https://seekvo.vercel.app";
+import { SITE_URL } from "@/lib/site";
 
 export default function robots(): MetadataRoute.Robots {
   return {
     rules: { userAgent: "*", allow: "/" },
-    sitemap: `${siteUrl}/sitemap.xml`,
+    sitemap: `${SITE_URL}/sitemap.xml`,
   };
 }

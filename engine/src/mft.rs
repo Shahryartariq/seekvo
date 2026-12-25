@@ -491,8 +491,10 @@ impl Scan {
             return;
         };
         let units = name
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]));
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| u16::from_le_bytes(pair));
         // Folder or file, and the size, are filled in once the whole table
         // has been read.
         self.records.push_utf16(owner, parent, units, false);
@@ -581,8 +583,10 @@ pub fn parse_file_record(bytes: &[u8]) -> Option<FileRecord> {
             ATTRIBUTE_FILE_NAME if is_resident => {
                 if let Some((parent, name)) = parse_file_name(attribute) {
                     let units = name
-                        .chunks_exact(2)
-                        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]));
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|&pair| u16::from_le_bytes(pair));
                     let name: String = char::decode_utf16(units)
                         .map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER))
                         .collect();

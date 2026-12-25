@@ -77,12 +77,12 @@ impl From<io::Error> for SnapshotError {
 fn check_value(bytes: &[u8]) -> u64 {
     const PRIME: u64 = 0x0000_0100_0000_01B3;
     let mut value = 0xCBF2_9CE4_8422_2325u64 ^ bytes.len() as u64;
-    let mut words = bytes.chunks_exact(8);
-    for word in &mut words {
-        let word = u64::from_le_bytes(word.try_into().expect("chunks of 8"));
+    let (words, rest) = bytes.as_chunks::<8>();
+    for &word in words {
+        let word = u64::from_le_bytes(word);
         value = (value ^ word).wrapping_mul(PRIME).rotate_left(29);
     }
-    for &byte in words.remainder() {
+    for &byte in rest {
         value = (value ^ u64::from(byte)).wrapping_mul(PRIME);
     }
     value
@@ -222,6 +222,16 @@ mod tests {
         let back = read(&mut saved(&records).as_slice()).unwrap();
         assert_eq!(back.origin, ORIGIN);
         assert_eq!(rows(&back.records), rows(&records));
+    }
+
+    #[test]
+    fn the_check_value_never_changes_so_saved_files_stay_readable() {
+        // Values worked out by the first version of `check_value`. If these
+        // change, every index saved before would be refused as damaged.
+        let bytes: Vec<u8> = (0u8..=250).collect();
+        assert_eq!(check_value(&bytes), 14_502_846_650_795_986_975);
+        assert_eq!(check_value(&bytes[..13]), 13_915_889_876_662_154_996);
+        assert_eq!(check_value(b""), 14_695_981_039_346_656_037);
     }
 
     #[test]

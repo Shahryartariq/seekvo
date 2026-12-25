@@ -15,7 +15,7 @@ concurrency:
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
@@ -27,6 +27,10 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run build
+      # The browser tests run against the build above, on a desktop and a
+      # phone screen.
+      - run: npx playwright install --with-deps chromium
+      - run: npm run test:e2e
 
   engine:
     name: engine (${{ matrix.os }})
